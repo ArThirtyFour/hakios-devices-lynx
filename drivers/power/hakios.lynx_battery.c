@@ -14,6 +14,7 @@
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <kern/startup.h>
+#include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -32,17 +33,49 @@ extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
 
 static vm_offset_t pads;
 static uint32_t i2c_failures;
+static LCK_GRP_DECLARE(gpp25_group, "lynx-gpp25");
+static LCK_SPIN_DECLARE(gpp25_lock, &gpp25_group);
 
 static inline uint32_t rd(vm_offset_t a) { return *(volatile uint32_t *)a; }
 static inline void wr(vm_offset_t a, uint32_t v) { *(volatile uint32_t *)a = v; __asm__ volatile ("dsb sy" ::: "memory"); }
 static void d(void) { delay_for_interval(5, NSEC_PER_USEC); }
 
+/* GPP25-2 is the right speaker reset. DAT reads include live I2C pull-ups,
+ * so a reset write must leave the two open-drain output latches low. */
+void lynx_gpp25_amp_reset(vm_offset_t bank, bool high);
+void
+lynx_gpp25_amp_reset(vm_offset_t bank, bool high)
+{
+	lck_spin_lock(&gpp25_lock);
+	wr(bank + 4, (rd(bank + 4) & ~7u) | (high ? 4u : 0u));
+	wr(bank, (rd(bank) & ~0xf00u) | 0x100u);
+	lck_spin_unlock(&gpp25_lock);
+}
+
+static void
+restore_i2c(uint32_t con)
+{
+	lck_spin_lock(&gpp25_lock);
+	wr(pads + GPP25, (rd(pads + GPP25) & ~0xffu) | (con & 0xffu));
+	lck_spin_unlock(&gpp25_lock);
+}
+
 static void
 line(unsigned pin, bool high)
 {
+	lck_spin_lock(&gpp25_lock);
 	uint32_t v = rd(pads + GPP25) & ~(0xfu << (4 * pin));
 
+	/* CS35L41 reset shares this bank. A DAT read/modify/write on pin 2
+	 * can latch the pull-ups on SCL/SDA. Always drive low or release. */
+	if (!high) {
+		uint32_t dat = rd(pads + GPP25 + 4);
+		if (dat & 3u) {
+			wr(pads + GPP25 + 4, dat & ~3u);
+		}
+	}
 	wr(pads + GPP25, high ? v : (v | (1u << (4 * pin))));
+	lck_spin_unlock(&gpp25_lock);
 }
 
 static bool line_in(unsigned pin) { return (rd(pads + GPP25 + 4) >> pin) & 1u; }
@@ -146,21 +179,28 @@ lynx_battery_thread(__unused void *parameter, __unused wait_result_t result)
 	uint32_t con, dat;
 
 	pads = ml_io_map(GPIO_PERIC1, 0x4000);
+	if (!pads) {
+		lynx_tlog("lynx_battery: cannot map GPP25\n");
+		thread_terminate(current_thread());
+		return;
+	}
+	lck_spin_lock(&gpp25_lock);
 	con = rd(pads + GPP25);
 	dat = rd(pads + GPP25 + 4);
 	wr(pads + GPP25 + 4, dat & ~3u);                        /* what an output drives: 0 */
 	wr(pads + GPP25, con & ~0xffu);                          /* both released */
+	lck_spin_unlock(&gpp25_lock);
 	delay_for_interval(1, NSEC_PER_MSEC);
 	lynx_tlog("lynx_battery: pads were con %#x dat %#x; released: SCL %d SDA %d\n", con, dat, line_in(0), line_in(1));
 	if (!line_in(0) || !line_in(1)) {
 		lynx_tlog("lynx_battery: the bus is not pulled up: nothing read\n");
-		wr(pads + GPP25, con);
+		restore_i2c(con);
 		thread_terminate(current_thread());
 		return;
 	}
 	if (!fg(0x21, &name) || !fg(0x00, &status)) {
 		lynx_tlog("lynx_battery: the fuel gauge at %#x does not answer\n", FG_ADDR);
-		wr(pads + GPP25, con);
+		restore_i2c(con);
 		thread_terminate(current_thread());
 		return;
 	}

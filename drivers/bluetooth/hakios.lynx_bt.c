@@ -16,7 +16,7 @@
  * Vendor commands: bluetoothd's are Broadcom's, for the chips of Apple's phones (OGF 0x3f: 0xfce2, 0xfd48 ...). On
  * this chip the same numbers are Qualcomm's and mean other things -- 0xfc00 is its firmware download, 0xfc0b writes
  * its NVM, 0xfc48 changes the baud rate -- so NONE of them reaches the chip: each is said in the log and answered
- * here "unknown command", the answer BT_HOST already knows how to turn into what bluetoothd's parsers take
+ * here with a local completion or "unknown command", which BT_HOST turns into what bluetoothd's parsers take
  * (hakios.bthost.c, skel_quirks).
  *
  * NOT YET: the UART stays at 115200 baud (11 KB/s: enough for LE, keyboards, pairing; too slow for music), it is
@@ -95,47 +95,49 @@ rx_byte(uint8_t *b, uint64_t until_ms)
 
 /*
  * One whole H4 packet from the chip, its type byte first (4 event, 2 ACL, 3 SCO, 5 ISO): its length, 0 when none
- * began within wait_ms, less than 0 when one began and did not end (the stream is then out of step; what follows
- * is dropped byte by byte until a type byte, and counted).
+ * began within wait_ms, -EIO for a truncated packet, -EMSGSIZE for a whole packet discarded for lack of room.
  */
 static int
 h4_read(uint8_t *h4, unsigned room, uint32_t wait_ms)
 {
 	uint64_t until = now_ms() + wait_ms;
+	uint8_t prefix[5], sink;
 	uint32_t header, body;
 
 	for (;;) {
-		if (!rx_byte(&h4[0], until)) {
+		if (!rx_byte(&prefix[0], until)) {
 			return 0;
 		}
-		if (h4[0] >= 2 && h4[0] <= 5) {
+		if (prefix[0] >= 2 && prefix[0] <= 5) {
 			break;
 		}
 		rx_stray++;
 	}
-	header = (h4[0] == 4) ? 2 : (h4[0] == 3 ? 3 : 4);
+	header = (prefix[0] == 4) ? 2 : (prefix[0] == 3 ? 3 : 4);
 	until = now_ms() + 300;
 	for (uint32_t i = 0; i < header; i++) {
-		if (!rx_byte(&h4[1 + i], until)) {
+		if (!rx_byte(&prefix[1 + i], until)) {
 			return -EIO;
 		}
 	}
-	switch (h4[0]) {
-	case 4:  body = h4[2]; break;
-	case 3:  body = h4[3]; break;
-	case 5:  body = (uint32_t)(h4[3] | h4[4] << 8) & 0x3fff; break;
-	default: body = (uint32_t)(h4[3] | h4[4] << 8); break;
+	switch (prefix[0]) {
+	case 4:  body = prefix[2]; break;
+	case 3:  body = prefix[3]; break;
+	case 5:  body = (uint32_t)(prefix[3] | prefix[4] << 8) & 0x3fff; break;
+	default: body = (uint32_t)(prefix[3] | prefix[4] << 8); break;
 	}
-	if (1 + header + body > room) {
-		return -EMSGSIZE;
+	/* Drain oversized frames too: payload bytes can look like H4 packet types. */
+	bool fits = 1 + header + body <= room;
+	if (fits) {
+		memcpy(h4, prefix, 1 + header);
 	}
 	until = now_ms() + 300 + body / 8;      /* 115200 baud is 11 bytes a millisecond */
 	for (uint32_t i = 0; i < body; i++) {
-		if (!rx_byte(&h4[1 + header + i], until)) {
+		if (!rx_byte(fits ? &h4[1 + header + i] : &sink, until)) {
 			return -EIO;
 		}
 	}
-	return (int)(1 + header + body);
+	return fits ? (int)(1 + header + body) : -EMSGSIZE;
 }
 
 static bool
@@ -287,9 +289,9 @@ look_at_the_air(uint32_t seconds)
 
 /* ---- the operations BT_HOST asks for ---- */
 
-/* the answers made here (to bluetoothd's vendor commands), waiting for the next receive: a ring of 7-byte events */
+/* Locally generated HCI completions, with an optional subcommand byte. */
 #define OURS    32u
-static uint8_t ours[OURS][7];
+static uint8_t ours[OURS][8];
 static volatile uint32_t ours_in, ours_out;     /* one thread, BT_HOST's, calls both send and receive */
 
 static int
@@ -363,7 +365,7 @@ lynx_bt_send(const uint8_t *h4, unsigned length)
 		return h4_write(le_host, sizeof(le_host)) ? 0 : EIO;
 	}
 	if (length >= 4 && h4[0] == 0x01 && (h4[2] >> 2) == 0x3f) {
-		/* a vendor command: Broadcom's number, which is another command on this chip. Not sent; "unknown command" */
+		/* Broadcom's number is another command on this chip. Never send it. */
 		static uint32_t said;
 		uint8_t *answer = ours[ours_in % OURS];
 
@@ -388,10 +390,64 @@ lynx_bt_send(const uint8_t *h4, unsigned length)
 		answer[4] = h4[1];
 		answer[5] = h4[2];
 		answer[6] = 0x01;
+		/* Broadcom LE Meta configuration is host-emulated. Padding the
+		 * completion stalls bluetoothd on both feature and filter setup.
+		 * BT_HOST expands the 0x37 query separately using its selector. */
+		if (h4[1] == 0xe9 && h4[2] == 0xfc && length >= 5 && length == 4u + h4[3]) {
+			answer[6] = 0x00;
+			if (h4[4] == 0x37) {
+				answer[2] = 5;
+				answer[6] = 0x01;
+				answer[7] = 0x37;
+			}
+		}
 		ours_in++;
 		return 0;
 	}
 	return h4_write(h4, length) ? 0 : EIO;
+}
+
+/* Independent of BT_HOST's packet dump limit. Only the receive thread calls this.
+ * Simple Pairing Complete is BR/EDR; LE encryption alone does not prove bonding. */
+static void
+log_link_status(const uint8_t *h4, int n)
+{
+	static unsigned logged;
+	const char *event;
+	unsigned status_at = 3;
+
+	if (logged >= 64 || n < 4 || h4[0] != 0x04 || n != 3 + h4[2]) {
+		return;
+	}
+	switch (h4[1]) {
+	case 0x03:
+		if (h4[2] != 11) return;
+		event = "connection complete";
+		break;
+	case 0x3e:
+		if (!((h4[3] == 0x01 && h4[2] == 19) || (h4[3] == 0x0a && h4[2] == 31) ||
+		    (h4[3] == 0x29 && h4[2] == 34))) return;
+		status_at = 4;
+		event = "LE connection complete";
+		break;
+	case 0x36:
+		if (h4[2] != 7) return;
+		event = "simple pairing complete";
+		break;
+	case 0x08:
+	case 0x59:
+		if (h4[2] != (h4[1] == 0x08 ? 4 : 5)) return;
+		event = h4[3] ? "encryption change" : (h4[6] ? "encryption on" : "encryption off");
+		break;
+	case 0x05:
+		if (h4[2] != 4) return;
+		event = "disconnect complete";
+		break;
+	default:
+		return;
+	}
+	logged++;
+	lynx_tlog("lynx_bt: HCI %s status=0x%02x\n", event, (unsigned)h4[status_at]);
 }
 
 static int
@@ -400,12 +456,18 @@ lynx_bt_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 	static uint32_t said;
 	int n;
 
-	if (ours_in != ours_out && room >= 7) {
-		memcpy(h4, ours[ours_out % OURS], 7);
+	if (ours_in != ours_out) {
+		const uint8_t *reply = ours[ours_out % OURS];
+		unsigned len = 3u + reply[2];
+		if (room < len) {
+			return -EMSGSIZE;
+		}
+		memcpy(h4, reply, len);
 		ours_out++;
-		return 7;
+		return (int)len;
 	}
 	n = h4_read(h4, room, wait_ms);
+	log_link_status(h4, n);
 	/* Apple's descriptor for the final init command 0x0c5b (id 0x7c)
 	 * checks Supported Commands octet 18, bit 3. The Qualcomm answer has
 	 * octet 18 = 0x83; without the bit bluetoothd refuses to issue it and
@@ -441,7 +503,8 @@ lynx_bt_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 	if (n < 0) {
 		if (said < 16) {
 			said++;
-			lynx_tlog("lynx_bt: a packet of type %u began and did not end (%d; %#x receive errors, %u stray bytes)\n", h4[0], n,
+			lynx_tlog("lynx_bt: %s H4 packet (%d; %#x receive errors, %u stray bytes)\n",
+			    n == -EMSGSIZE ? "oversized" : "truncated", n,
 			    rx_errors, rx_stray);
 		}
 		return 0;       /* (not an error BT_HOST can do anything about; the stream finds its step again by itself) */

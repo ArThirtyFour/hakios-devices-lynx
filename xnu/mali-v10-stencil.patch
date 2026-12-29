@@ -1,0 +1,80 @@
+diff --git a/hakios-metal/plugin/HakiosMetal.m b/hakios-metal/plugin/HakiosMetal.m
+index 207333f..bd6fe5c 100644
+--- a/hakios-metal/plugin/HakiosMetal.m
++++ b/hakios-metal/plugin/HakiosMetal.m
+@@ -65,15 +65,26 @@ deviceInit(id self, SEL _cmd, unsigned int port)
+ static hakios_metal_device *gpu(void);
+ #endif
+ 
+-/* what the GPU is, by its ID: arch 11 (GPU_ID's top nibble) the Pixel 8a's Mali-G715, else redwood's Adreno */
++#ifdef HAKIOS_METAL_GPU
++static NSString *
++gpuModel(hakios_metal_device *g)
++{
++	switch (hakios_metal_gpu_id(g) >> 28) {
++	case 10: return @"Mali-G710";
++	case 11: return @"Mali-G715";
++	default: return @"Adreno 642L";
++	}
++}
++#endif
++
+ static NSString *
+ gpuName(void)
+ {
+ #ifdef HAKIOS_METAL_GPU
+ 	hakios_metal_device *g = gpu();
+ 
+-	if (g != NULL && hakios_metal_gpu_id(g) >> 28 == 11) {
+-		return @"Mali-G715";
++	if (g != NULL) {
++		return gpuModel(g);
+ 	}
+ #endif
+ 	return @"Adreno 642L";
+@@ -170,8 +181,7 @@ gpu(void)
+ #else
+ 		gGPU = hakios_metal_open();
+ #endif
+-		say(gGPU != NULL ? [NSString stringWithFormat:@"the GPU: %#llx (%s), through hakios-metal", hakios_metal_gpu_id(gGPU),
+-		                       hakios_metal_gpu_id(gGPU) >> 28 == 11 ? "Mali-G715" : "Adreno"]
++		say(gGPU != NULL ? [NSString stringWithFormat:@"the GPU: %#llx (%@), through hakios-metal", hakios_metal_gpu_id(gGPU), gpuModel(gGPU)]
+ 		                 : [NSString stringWithFormat:@"no GPU (%s): buffers in plain memory, no command buffers", hakios_metal_error()]);
+ 	});
+ 	return gGPU;
+--- a/hakios-metal/src/mali/c_api_mali.cpp
++++ b/hakios-metal/src/mali/c_api_mali.cpp
+@@ -1210,7 +1210,8 @@
+     tex[4] = (uint32_t)plane_va;
+     tex[5] = (uint32_t)(plane_va >> 32);
+     plane[0] = 10 | 1 << 4 | 2 << 8 | (bytes == 1 ? 0u : bytes == 2 ? 1u : 2u) << 24;
+-    plane[1] = stride * h;
++    // The size covers all samples; the slice stride in word 6 covers one.
++    plane[1] = stride * h * samples;
+     plane[2] = (uint32_t)va;
+     plane[3] = (uint32_t)(va >> 32);
+     plane[4] = stride;
+@@ -1241,7 +1242,8 @@
+ zsdFromShader(uint32_t *w, unsigned zs)
+ {
+     memset(w, 0, 32);
+-    const uint32_t w4 = 1u << 21 | 1u << 22 | 1u << 23;
++    // The preload shader writes Z/S, so v10's Shader read only Z/S bit must stay clear.
++    const uint32_t w4 = 1u << 22 | 1u << 23;
+     w[0] = 7 | 7u << 4 | 7u << 16;
+     w[4] = w4 | 2u << 25 | 7u << 29;
+     if (zs & 1) {
+@@ -4827,10 +4829,9 @@
+     auto *w = dj.zsd;
+     memset(w, 0, 32);
+     w[0] = 7 | 7u << 4 | 7u << 16;                     // stencil faces: always (no test)
+-    // (word 4: v11's separated dependency tracking 21, depth cull 22, clamp mode [0, 1] (1) at 23, depth from fixed
+-    // function (2) at 25 -- the two genxml defaults that are not zero, without which the depth test did nothing;
+-    // v10 port: these bit positions are arch-11's, check them against v10.xml's depth/stencil descriptor)
+-    const uint32_t w4 = 1u << 21 | 1u << 22 | 1u << 23 | 2u << 25;
++    // On v10 bit 21 opts into Shader read only Z/S. Leave it clear for ordinary depth/stencil tests and updates.
++    // Depth cull at 22, clamp to [0, 1] at 23, depth from fixed function at 25.
++    const uint32_t w4 = 1u << 22 | 1u << 23 | 2u << 25;
+     w[4] = w4 | 7u << 29;                               // depth: always, nothing written
+     if (!draw) {
+         return true;

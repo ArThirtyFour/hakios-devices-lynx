@@ -9,7 +9,6 @@ driver LYNX_AOC
 	file    bsd/dev/hakios.lynx_aoc.c
 	requires GUARD
 	help    the Pixel 7a's AoC (audio, sensors): started cold through the GSA's mailbox (gsa-ns 0x17c90000: load, cmd 90)
-	help    and Trusty's hwmgr.aoc service (start; drivers/aoc has none yet -- lynx_trusty_aoc_cmd is a weak stub), its
-	help    SysMMU (0x1a090000) windows and both S2MPUs (0x1a0b0000, 0x17c60000) opened first; aoc=1 reads the state and the
-	help    GSA's chip id, aoc=2 looks for a running control block, aoc=3 does the full load, and aocsound=1 plays Darwin's
-	help    sound through it (aocplay=N a tone first)
+	help    and Trusty's hwmgr.aoc service (LYNX_TRUSTY). aoc=1 reads the GSA chip id, aoc=2 also queries Trusty,
+	help    aoc=3 loads fw/aoc.bin and starts the AoC. aocsound=1 feeds Darwin audio. For a silent ring test use
+	help    trusty=3 aoc=3 amp=1 speaker=0 aocsound=0 aocplay=2 aocplay_amp=0 aocvol=0.

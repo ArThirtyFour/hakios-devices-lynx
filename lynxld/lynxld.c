@@ -325,13 +325,15 @@ void lynxld_main(uint64_t fdt, uint64_t self)
     /* -- payload -- */
     const struct pay2 *p = (const struct pay2 *)(base + PAYLOAD_OFF);
     const char m[8] = { 'L','Y','N','X','P','A','Y','2' };
-    for (int i = 0; i < 8; i++) if (p->magic[i] != m[i]) { fail("payload magic"); return; }
+    for (int i = 0; i < 7; i++) if (p->magic[i] != m[i]) { fail("payload magic"); return; }
+    int usb_rd = p->magic[7] == '3';
+    if (!usb_rd && p->magic[7] != '2') { fail("payload version"); return; }
     const uint8_t *g = (const uint8_t *)(p + 1);
     const uint8_t *rd = g + al16(p->gspe_len);
-    const char *cmd = (const char *)(rd + al16(p->rd_len));
+    const char *cmd = (const char *)(rd + (usb_rd ? 0 : al16(p->rd_len)));
     if (p->cmd_len == 0 || p->cmd_len > 400 || cmd[p->cmd_len - 1] != 0) { fail("cmdline"); return; }
     if (crc32(g, p->gspe_len) != p->gspe_crc) { fail("gspe crc"); return; }
-    if (crc32(rd, p->rd_len) != p->rd_crc) { fail("ramdisk crc"); return; }
+    if (!usb_rd && crc32(rd, p->rd_len) != p->rd_crc) { fail("ramdisk crc"); return; }
     struct lynx_gspe_plan plan;
     if (lynx_gspe_validate(g, p->gspe_len, &plan) || plan.virtual_base != KVB) { fail("gspe invalid"); return; }
     log_str("payload ok\n");
@@ -372,7 +374,25 @@ void lynxld_main(uint64_t fdt, uint64_t self)
 
     log_str("segments placed\n"); log_flush();
     memset((void *)(uintptr_t)rd_pa, 0, rd_size);
-    memcpy((void *)(uintptr_t)rd_pa, rd, p->rd_len);
+    if (usb_rd) {
+        /* PAY3 carries only the expected length and CRC. Never use a host-supplied DMA address. */
+        if (p->rd_len < 4096 || (p->rd_len & 4095) || send("RAMDISK READY\r\n", 15)) {
+            fail("ramdisk header"); return;
+        }
+        for (uint64_t off = 0; off < p->rd_len;) {
+            uint32_t got = 0, n = p->rd_len - off > CHUNK ? CHUNK : (uint32_t)(p->rd_len - off);
+            if (usbgadget_read_start(rd_pa + off, n) || wait_read(&got, 30) || got != n) {
+                fail("ramdisk transfer"); return;
+            }
+            off += got;
+        }
+        if (rd32(rd_pa + 32) != 0x4253584eu || crc32((const uint8_t *)(uintptr_t)rd_pa, p->rd_len) != p->rd_crc) {
+            fail("USB ramdisk crc"); return;
+        }
+        send("RAMDISK OK\r\n", 12);
+    } else {
+        memcpy((void *)(uintptr_t)rd_pa, rd, p->rd_len);
+    }
     log_str("md1 placed\n"); log_flush(); pet();
 
     /* -- return slot: checkpoint 0 = run the whole way -- */
@@ -430,6 +450,9 @@ void lynxld_main(uint64_t fdt, uint64_t self)
     dt_prop(&w, "random-seed", seed, sizeof(seed));
     dt_u64(&w, "dram-base", PHYS_BASE);
     dt_u64(&w, "dram-size", WIN_SIZE);
+    /* Only the first 512 KiB of qkuz's low Wi-Fi window, outside XNU's DRAM. */
+    const uint64_t wifi_sbl[] = { 0xf0000000ull, 0x80000ull };
+    dt_prop(&w, "lynx-wifi-sbl", wifi_sbl, sizeof(wifi_sbl));
     dt_u32(&w, "debug-enabled", 1);
     dt_u32(&w, "display-scale", 3);
     dt_u32(&w, "display-rotation", 0);
