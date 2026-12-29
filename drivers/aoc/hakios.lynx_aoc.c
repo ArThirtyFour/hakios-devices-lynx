@@ -10,13 +10,14 @@
  * and the reference notes in the omarchy cheetah/gs201 port, AOC-PLAN.md -- same SoC, same sequence):
  *
  *   1. request_aoc_on: write 1 to aoc_req (0x181d0000); the acknowledge is aoc_req + 0x40 (aoc_v1.c).
- *   2. Open the AoC's S2MPU (0x1a0b0000) and the GSA's (0x17c60000): CTRL0 = 0 passes everything. The GSA reads the
+ *   2. Check for an inactive AoC through Trusty before changing its mappings. The AoC's S2MPU (0x1a0b0000) is opened
+ *      after the table is installed. On both it and the GSA's (0x17c60000), CTRL0 = 0 passes everything. The GSA reads the
  *      image header by DMA, so its S2MPU must be open for the load, under a GSA wakelock (cmd 150/151). Stock's pKVM
  *      programs both; nothing does here, so this driver does. Only CTRL0 is touched -- other S2MPU registers can reset
  *      the SoC (s2mpu-regs.h).
  *   3. Install the AoC's System MMU (sysmmu_asoc, 0x1a090000, SysMMU v8.1) windows. The firmware addresses its carve-out
  *      at 0x98000000, which is physically the GXP region, so translation is REQUIRED -- the firmware's own image header
- *      lists six 1 MiB windows (AoC address -> physical): 0x98000000->0x94000000 (48 MiB carve-out), 0x9b000000->
+ *      lists six windows in 1 MiB units (AoC address -> physical): 0x98000000->0x94000000 (48 MiB carve-out), 0x9b000000->
  *      0x97000000 (4 MiB xhci-dma), 0x9e000000->0x18200000 (2 MiB mailboxes), 0x9e200000->0x17c00000 (1 MiB GSA),
  *      0x9e500000->0x11200000 (1 MiB USB PHY), 0x9e300000->0x40000000 (1 MiB PCIe outbound). All 1 MiB multiples, so a
  *      first-level-only table of sections covers them (samsung-iommu.c, VID 0).
@@ -27,8 +28,7 @@
  *      triples (board id/rev, carve-out, the three heaps, chip, a seed).
  *   7. GSA_AOC_START. On gs201 the bare mailbox command (91 START) is NOT enough -- the GSA accepts it but the A32
  *      faults silently on the secure side (state 4); stock sends START through Trusty's hwmgr.aoc service, which does
- *      secure-side setup first. So START goes through lynx_trusty_aoc_cmd() (weak: the Trusty client is not ported to
- *      lynx yet -- see the report), with the mailbox command 91 as a documented fallback.
+ *      secure-side setup first. START goes through drivers/trusty's lynx_trusty_aoc_cmd().
  *   8. Wait for the firmware to write AOC_MAGIC (0xa0c00a0c) into its control block at carve-out + image_size.
  *
  * The GSA mailbox (gsa_mbox.c): 16 shared registers SR0-15 at +0x80; a request writes the command into SR0, the
@@ -41,11 +41,8 @@
  * with a doorbell: the service's flags bits 19-23 name one of the 48 mailbox channels, reached through the three
  * whitechapel mailboxes (0x18300000 A32, 0x18320000 F1, 0x18340000 P6; 16 channels each; INTGR0 +0x20, INTSR0 +0x2c).
  *
- *   aoc=1   a look: aoc_req and the AoC's state, the GSA mailbox's registers, one harmless request
- *           (GSA_MB_CMD_GET_CHIP_ID, 3) and the AoC state command (91 GET_STATE) -- can this kernel talk to the GSA at
- *           all. Nothing switched on, nothing written but the mailbox.
- *   aoc=2   ... and one word 6 MiB into the carve-out, where a running firmware keeps its control block by default --
- *           whether the AoC is already up (it is not, after a cold fastboot boot).
+ *   aoc=1   read the request and mailbox registers and ask the GSA for the chip id (3).
+ *   aoc=2   ... and ask Trusty for the AoC state, without reading potentially locked firmware memory.
  *   aoc=3   THE AOC STARTED, as Android does: aoc_req, S2MPUs, SysMMU windows, the image (fw/aoc.bin, or
  *           /private/var/hakios/fw/aoc.bin left there by userland/src/init.c) checked and copied, the GSA load (90),
  *           the parameters, the start through Trusty (lynx_trusty_aoc_cmd) and the control block awaited.
@@ -83,26 +80,18 @@ extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation
 /* Every lynx driver logs through the touch driver's lynx_tlog (printf and the ramoops console the loader reads). */
 extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
 
-/*
- * Trusty's hwmgr.aoc service is how gs201 starts the AoC (the bare mailbox START is not enough). The client is the Pixel
- * 8a's hakios.akita_trusty.c, not ported to lynx yet: this weak reference stays 0 until one is built, so the driver runs
- * its read-only probes (aoc=1/aoc=2) but aoc=3 stops at the start. Returns < 0 when not reachable, > 0 the GSA's error;
- * *state the AoC's state after (0 inactive, 1 loaded, 2 running).
- */
-int lynx_trusty_aoc_cmd(uint32_t cmd, uint32_t *state) __attribute__((weak));
-
-/*
- * ... and a weak definition of it, so that a kernel built without the Trusty client still links (a weak undefined
- * symbol is not enough for this kernel's link): it answers -2, "there is no client", which the start treats as
- * "cannot go further" rather than as the GSA's error.
- */
-__attribute__((weak)) int
+/* Require the real client when configured; a probe-only kernel can still build without it. */
+#ifdef HAKIOS_LYNX_TRUSTY
+extern int lynx_trusty_aoc_cmd(uint32_t cmd, uint32_t *state);
+#else
+static int
 lynx_trusty_aoc_cmd(uint32_t cmd, uint32_t *state)
 {
 	(void)cmd;
 	(void)state;
 	return -2;
 }
+#endif
 
 /* drivers/audio (amp=2): the CS35L41s */
 int lynx_amp_speaker(int on) __attribute__((weak));
@@ -212,7 +201,7 @@ gsa_request_ms(uint32_t cmd, const uint32_t *args, uint32_t argc, uint32_t *rsp,
 	*err = rd(gsa, MBOX_SR(1));
 	uint32_t n = rd(gsa, MBOX_SR(2));
 	*rsp_n = 0;
-	if (answered && got == (cmd | GSA_MB_CMD_RSP) && n + 3 <= MBOX_SR_NUM) {
+	if (answered && got == (cmd | GSA_MB_CMD_RSP) && n <= MBOX_SR_NUM - 3) {
 		for (uint32_t i = 0; i < n; i++) {
 			rsp[i] = rd(gsa, MBOX_SR(i + 3));
 		}
@@ -222,7 +211,7 @@ gsa_request_ms(uint32_t cmd, const uint32_t *args, uint32_t argc, uint32_t *rsp,
 	wr(gsa, MBOX_INTMR0, rd(gsa, MBOX_INTMR0) | 1u);
 	lynx_tlog("lynx aoc: GSA request %u: %s (SR0 0x%x, error %u, %u words)\n", cmd, answered ? "answered" : "NO ANSWER",
 	    got, *err, n);
-	return answered && got == (cmd | GSA_MB_CMD_RSP) ? 0 : -1;
+	return answered && got == (cmd | GSA_MB_CMD_RSP) && n <= MBOX_SR_NUM - 3 ? 0 : -1;
 }
 
 /* the GSA's S2MPU held open (CTRL0 = 0) for one data transfer, under its wakelock */
@@ -236,7 +225,7 @@ gsa_s2mpu_open(bool open)
 	if (open == gsa_open) {
 		return true;
 	}
-	if (open && gsa_request(GSA_MB_CMD_WAKELOCK_ACQUIRE, NULL, 0, rsp, &n, &err) != 0) {
+	if (open && (gsa_request(GSA_MB_CMD_WAKELOCK_ACQUIRE, NULL, 0, rsp, &n, &err) != 0 || err != 0)) {
 		lynx_tlog("lynx aoc: the GSA's wakelock not taken; its S2MPU left as it is (CTRL0 0x%x)\n", before);
 		return false;
 	}
@@ -294,22 +283,58 @@ sysmmu_section(uint64_t pa, bool shareable)
 	return (uint32_t)(pa >> 4) | SYSMMU_SECT | (shareable ? SYSMMU_SHAREABLE : 0);
 }
 
-static void
-sysmmu_install(const uint32_t *windows, uint32_t count)
+/* Fixed lynx allowlist. The GSA has not authenticated the header when we build the table. */
+static const struct {
+	uint32_t va, pa, mib;
+} sysmmu_windows[] = {
+	{ AOC_DRAM_AOC, AOC_DRAM_PHYS, AOC_DRAM_SIZE >> 20 },
+	{ 0x9b000000, 0x97000000, 4 },  /* xhci-dma */
+	{ 0x9e000000, 0x18200000, 2 },  /* mailboxes */
+	{ 0x9e200000, 0x17c00000, 1 },  /* GSA */
+	{ 0x9e500000, 0x11200000, 1 },  /* USB PHY */
+	{ 0x9e300000, 0x40000000, 1 },  /* PCIe outbound */
+};
+
+static bool
+sysmmu_matches(const uint8_t *cfg)
+{
+	uint16_t offset, bytes;
+	memcpy(&offset, cfg + 20, sizeof(offset));
+	memcpy(&bytes, cfg + 22, sizeof(bytes));
+	if (offset + bytes > 256 || bytes != sizeof(uint64_t) * (sizeof(sysmmu_windows) / sizeof(sysmmu_windows[0]))) {
+		return false;
+	}
+	/* aoc_firmware.h: 20 bits VA, 24 bits PA and 20 bits length, in 4 KiB pages. */
+	for (unsigned i = 0; i < bytes / sizeof(uint64_t); i++) {
+		uint64_t entry;
+		memcpy(&entry, cfg + offset + i * sizeof(entry), sizeof(entry));
+		if ((entry & 0xfffff) != sysmmu_windows[i].va >> 12 ||
+		    ((entry >> 20) & 0xffffff) != sysmmu_windows[i].pa >> 12 ||
+		    (entry >> 44) != sysmmu_windows[i].mib << 8) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+sysmmu_install(void)
 {
 	vm_offset_t table = 0;
+	uint32_t sections = 0;
 
-	if (kmem_alloc_contig(kernel_map, &table, SYSMMU_LV1_SIZE, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	if (kmem_alloc_contig(kernel_map, &table, SYSMMU_LV1_SIZE, 0, 0, (SYSMMU_LV1_SIZE >> PAGE_SHIFT) - 1, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		lynx_tlog("lynx aoc: no 256 KiB for the System MMU's first-level table\n");
-		return;
+		return false;
 	}
-	for (uint32_t i = 0; i < count; i++) {
-		uint64_t aoc_va = (uint64_t)windows[3 * i], pa = (uint64_t)windows[3 * i + 1] | (uint64_t)windows[3 * i + 2] << 32;
-		uint32_t idx = (uint32_t)(aoc_va >> 20);
-
-		/* the carve-out is shareable (the AoC and the AP share it); the MMIO windows are device memory */
-		*(volatile uint32_t *)(table + idx * 4) = sysmmu_section(pa, aoc_va == AOC_DRAM_AOC);
+	for (unsigned i = 0; i < sizeof(sysmmu_windows) / sizeof(sysmmu_windows[0]); i++) {
+		uint32_t idx = sysmmu_windows[i].va >> 20;
+		for (uint32_t j = 0; j < sysmmu_windows[i].mib; j++) {
+			((volatile uint32_t *)table)[idx + j] = sysmmu_section(sysmmu_windows[i].pa + (j << 20),
+			    sysmmu_windows[i].va == AOC_DRAM_AOC);
+			sections++;
+		}
 	}
 	/* the table cleaned to memory: the System MMU reads it through its own bus master */
 	for (vm_offset_t line = table; line < table + SYSMMU_LV1_SIZE; line += 64) {
@@ -323,10 +348,11 @@ sysmmu_install(const uint32_t *windows, uint32_t count)
 	wr(sysmmu, SYSMMU_VM_FLPT_BASE, (uint32_t)(kvtophys(table) >> 12));
 	wr(sysmmu, SYSMMU_VM_ALL_INV, 1);
 	wr(sysmmu, SYSMMU_VM_CTRL, SYSMMU_VID_STALL | SYSMMU_VID_ENABLE);  /* stall on fault, VID 0 on */
-	wr(sysmmu, SYSMMU_CTRL, ctrl | SYSMMU_CTRL_ENABLE | SYSMMU_CTRL_INT);  /* enable, faults to the AP */
+	wr(sysmmu, SYSMMU_CTRL, (ctrl & ~SYSMMU_CTRL_BLOCK) | SYSMMU_CTRL_ENABLE | SYSMMU_CTRL_INT);
 	__builtin_arm_dsb(0xf);
-	lynx_tlog("lynx aoc: the AoC's System MMU: %u windows at VID 0 (table 0x%llx); CTRL 0x%x -> 0x%x\n", count,
+	lynx_tlog("lynx aoc: the AoC's System MMU: %u MiB at VID 0 (table 0x%llx); CTRL 0x%x -> 0x%x\n", sections,
 	    kvtophys(table), ctrl, rd(sysmmu, SYSMMU_CTRL));
+	return true;
 }
 
 /* ---- the AoC's IPC: services, their queues, the doorbells (aoc_ipc_core.c, mailbox-wc.c) --------------------- */
@@ -346,7 +372,11 @@ aoc_service(const char *name)
 {
 	uint32_t count = rd(ipc_base, 24), each = rd(ipc_base, 28), at = rd(ipc_base, 32);
 
-	for (uint32_t k = 0; k < count && each >= 92; k++) {
+	if (each < 92 || ((at | each) & 3) || at > ipc_room || count > (ipc_room - at) / each) {
+		lynx_tlog("lynx aoc: invalid IPC services table\n");
+		return 0;
+	}
+	for (uint32_t k = 0; k < count; k++) {
 		vm_offset_t h = ipc_base + at + k * each;
 		char nm[33];
 
@@ -390,7 +420,8 @@ aoc_write(vm_offset_t svc, const void *msg, uint32_t len)
 	vm_offset_t r = region(svc, AOC_DOWN);
 	uint32_t off = rd(r, 0), size = rd(r, 4), slots = rd(r, 8), tx = rd(r, 12), rx = rd(r, 16);
 
-	if (slots == 0 || len + 8 > size || tx - rx >= slots) {
+	if (slots == 0 || size < 8 || len > size - 8 || tx - rx >= slots || ((off | size) & 3) ||
+	    off > ipc_room || slots > (ipc_room - off) / size) {
 		return false;
 	}
 	vm_offset_t slot = ipc_base + off + size * (tx % slots);
@@ -407,7 +438,7 @@ aoc_write(vm_offset_t svc, const void *msg, uint32_t len)
 	return true;
 }
 
-/* the next message from the AoC on SVC (polled, up to MS ms): its length, or -1 */
+/* The next message: its length, -1 if unavailable, -2 if a bad slot was consumed. */
 static int
 aoc_read(vm_offset_t svc, void *buf, uint32_t cap, int ms)
 {
@@ -416,21 +447,41 @@ aoc_read(vm_offset_t svc, void *buf, uint32_t cap, int ms)
 	for (int i = 0; i <= ms * 10; i++) {
 		uint32_t off = rd(r, 0), size = rd(r, 4), slots = rd(r, 8), tx = rd(r, 12), rx = rd(r, 16);
 
-		if (slots != 0 && tx != rx) {
+		if (slots == 0 || size < 8 || ((off | size) & 3) || off > ipc_room || slots > (ipc_room - off) / size) {
+			return -1;
+		}
+		if (tx != rx) {
 			vm_offset_t slot = ipc_base + off + size * (rx % slots);
 			uint32_t len = rd(slot, 0) & 0xffff;
-			uint32_t n = len < cap ? len : cap;
+			/* Retire a malformed slot too, otherwise every later command reads it again. */
+			bool valid = len <= size - 8;
+			uint32_t n = valid ? (len < cap ? len : cap) : 0;
 
 			for (uint32_t k = 0; k < n; k++) {
 				((uint8_t *)buf)[k] = *(volatile uint8_t *)(slot + 8 + k);
 			}
 			wr(r, 16, rx + 1);
 			wr(r, 24, (rd(r, 24) + 1) % size);
-			return (int)len;
+			return valid ? (int)len : -2;
 		}
 		delay(100);
 	}
 	return -1;
+}
+
+/* Packed little-endian fields can start at odd addresses, notably EP_SETUP2 +9 and +13. */
+static uint16_t
+aoc_get16(const uint8_t *p)
+{
+	uint16_t v;
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static void
+aoc_put32(uint8_t *p, uint32_t v)
+{
+	memcpy(p, &v, sizeof(v));
 }
 
 /* an audio command round trip on SERVICE (aoc_alsa_hw.c's aoc_audio_control): old replies dropped, the command, its reply */
@@ -445,25 +496,44 @@ aoc_audio_cmd(const char *service, void *cmd, uint32_t len)
 		lynx_tlog("lynx aoc: no service %s\n", service);
 		return -1;
 	}
-	while (aoc_read(svc, junk, sizeof(junk), 0) >= 0) {
+	for (unsigned i = 0; i < 128 && aoc_read(svc, junk, sizeof(junk), 0) != -1; i++) {
 	}
 	uint8_t *c = cmd;
 	c[0] = 0;                                       /* struct CONTAINER_HDR: DATA_TYPE_CMD, a counter, the length */
 	c[1] = cntr++;
-	*(uint16_t *)(c + 2) = (uint16_t)len;
+	uint16_t length = (uint16_t)len;
+	memcpy(c + 2, &length, sizeof(length));
 	if (!aoc_write(svc, cmd, len)) {
 		lynx_tlog("lynx aoc: %s: its queue is full\n", service);
 		return -1;
 	}
-	uint16_t id = *(uint16_t *)(c + 4);
+	uint16_t id = aoc_get16(c + 4);
 	uint8_t reply[128];
 	int got = aoc_read(svc, reply, sizeof(reply), 1000);
-	if (got < 0) {
+	if (got == -1) {
 		lynx_tlog("lynx aoc: %s: no reply to command %u in 1 s\n", service, id);
+	} else if (got == -2) {
+		lynx_tlog("lynx aoc: %s: malformed IPC slot for command %u\n", service, id);
 	} else if (got == 4) {                          /* (aoc_audio_control: a 4-byte reply is an error code) */
-		lynx_tlog("lynx aoc: %s: command %u: error 0x%x\n", service, id, *(uint32_t *)reply);
+		uint32_t error;
+		memcpy(&error, reply, sizeof(error));
+		lynx_tlog("lynx aoc: %s: command %u: error 0x%x\n", service, id, error);
+		return -1;
+	} else if (got < 8 || (uint32_t)got > sizeof(reply) || (id == 233 && got < 9)) {
+		lynx_tlog("lynx aoc: %s: invalid reply to command %u (%d bytes)\n", service, id, got);
 		return -1;
 	} else {
+		/* Firmware 14022723-polygon returned 301 for all eleven EP_SETUP
+		 * requests on audio_output_control. Its counter is independent of
+		 * the host's. The channel is drained before each synchronous call. */
+		uint16_t response_id = aoc_get16(reply + 4);
+		if (response_id != id) {
+			lynx_tlog("lynx aoc: command %u got reply id %u, %d bytes, counter %u/%u\n",
+			    id, response_id, got, reply[1], c[1]);
+			if (id != 206 || response_id != 301 || got != 28 || len != 28) {
+				return -1;
+			}
+		}
 		memcpy(cmd, reply, (uint32_t)got < len ? (uint32_t)got : len);
 	}
 	return got;
@@ -472,11 +542,12 @@ aoc_audio_cmd(const char *service, void *cmd, uint32_t len)
 static bool
 aoc_out_cmd(const char *what, void *cmd, uint32_t len, uint16_t id)
 {
-	*(uint16_t *)((uint8_t *)cmd + 4) = id;
+	memcpy((uint8_t *)cmd + 4, &id, sizeof(id));
 	int got = aoc_audio_cmd("audio_output_control", cmd, len);
-	lynx_tlog("lynx aoc: %s (%u): %s, reply field %d\n", what, id, got < 0 ? "FAILED" : "done", got < 0 ? 0 :
-	    *(int16_t *)((uint8_t *)cmd + 6));
-	return got >= 0;
+	int16_t reply = got < 0 ? 0 : (int16_t)aoc_get16((uint8_t *)cmd + 6);
+	bool ok = got >= 0 && reply >= 0;
+	lynx_tlog("lynx aoc: %s (%u): %s, reply field %d\n", what, id, ok ? "done" : "FAILED", reply);
+	return ok;
 }
 
 /* ---- a sound through the AoC (aocplay=SECONDS with aoc=3): Google's ALSA driver's playback, by hand ---------------
@@ -604,6 +675,14 @@ aoc_tone(vm_offset_t ring, uint32_t size, uint32_t at, uint32_t bytes, uint64_t 
 	}
 }
 
+static bool
+aoc_playback_ring(vm_offset_t svc, uint32_t off, uint32_t size)
+{
+	uint32_t wp = rd(region(svc, AOC_DOWN), 20);
+	return ((rd(svc, 32) >> 16) & 7) == 1 && ((off | size | wp) & 3) == 0 &&
+	       wp < size && (uint64_t)off + size <= ipc_room;
+}
+
 static void
 aoc_play(void)
 {
@@ -621,7 +700,7 @@ aoc_play(void)
 	lynx_tlog("lynx aoc: %s: flags 0x%x (type %u, mailbox %u), down: %u bytes at +0x%x, slots %u, tx %u rx %u wp %u rp %u\n",
 	    svcname, rd(svc, 32), (rd(svc, 32) >> 16) & 7, (rd(svc, 32) >> 19) & 0x1f, size, off, rd(r, 8), rd(r, 12), rd(r, 16),
 	    rd(r, 20), rd(r, 24));
-	if (size < 7680 || ((rd(svc, 32) >> 16) & 7) != 1 || (uint64_t)off + size > ipc_room) {   /* (a ring: bytes, tx counts) */
+	if (size < 7680 || !aoc_playback_ring(svc, off, size)) {
 		lynx_tlog("lynx aoc: %s is not the ring expected; no sound\n", svcname);
 		return;
 	}
@@ -635,7 +714,7 @@ aoc_play(void)
 	}
 
 	uint8_t ep[28] = { 0 };                         /* struct CMD_AUDIO_OUTPUT_EP_SETUP: metadata -- chan, bits, sr, format, offset */
-	*(uint32_t *)(ep + 12) = 48000;                 /* watermark */
+	aoc_put32(ep + 12, 48000);                      /* watermark */
 	ep[20] = 2;                                     /* CH_STEREO */
 	ep[21] = 1;                                     /* WIDTH_16_BIT */
 	ep[22] = 5;                                     /* SR_48KHZ */
@@ -645,8 +724,8 @@ aoc_play(void)
 	ep[27] = 0;                                     /* ENTRYPOINT_MODE_PLAYBACK */
 	uint8_t ep2[18] = { 0 };                        /* struct CMD_AUDIO_OUTPUT_EP_SETUP2 */
 	ep2[8] = (uint8_t)aocep;
-	*(uint32_t *)(ep2 + 9) = buffer;
-	*(uint32_t *)(ep2 + 13) = period;
+	aoc_put32(ep2 + 9, buffer);
+	aoc_put32(ep2 + 13, period);
 	ep2[17] = 0;
 	uint8_t bind[11] = { 0 };                       /* struct CMD_AUDIO_OUTPUT_BIND: src, dst, bind */
 	bind[8] = (uint8_t)aocep;
@@ -661,7 +740,11 @@ aoc_play(void)
 	    !aoc_out_cmd("BIND2 to the speaker", bind, sizeof(bind), 271)) {
 		return;
 	}
-	(void)aoc_volume((uint8_t)aocep, 0);
+	if (!aoc_volume((uint8_t)aocep, 0)) {
+		bind[10] = 0;
+		aoc_out_cmd("BIND2 off", bind, sizeof(bind), 271);
+		return;
+	}
 
 	/* the ring filled half before the source goes on, then kept half full for AOCPLAY seconds */
 	vm_offset_t ring = ipc_base + off;
@@ -674,7 +757,7 @@ aoc_play(void)
 	__builtin_arm_dsb(0xf);
 	aoc_signal(svc);
 	if (!aoc_out_cmd("SOURCE on", src, sizeof(src), 201)) {
-		return;
+		goto stop;
 	}
 	aoc_sink_mode();
 
@@ -695,7 +778,7 @@ aoc_play(void)
 			__builtin_arm_dsb(0xf);
 			aoc_signal(svc);
 		}
-		if (ms == 200 && rd(r, 16) != rx0 && lynx_amp_speaker) {  /* the AoC reading: its TDM runs, the amps' PLL can lock */
+		if (aocplay_amp != 0 && ms == 200 && rd(r, 16) != rx0 && lynx_amp_speaker) {
 			amps = (aocplay_matrix && lynx_amp_variant ? lynx_amp_variant(1) : lynx_amp_speaker(1)) == 0;
 			seg = 0;
 		}
@@ -720,6 +803,7 @@ aoc_play(void)
 	if (amps) {
 		lynx_amp_speaker(0);
 	}
+stop:
 	src[9] = 0;
 	aoc_out_cmd("SOURCE off", src, sizeof(src), 201);
 	bind[10] = 0;
@@ -735,12 +819,13 @@ aoc_talk(void)
 	for (int i = 0; i < 3; i++) {
 		aoc_mbox[i] = ml_io_map(AOC_DOORBELL(i), 0x1000);
 	}
-	uint8_t cmd[9] = { 0 };
-	*(uint16_t *)(cmd + 4) = 233;                   /* CMD_AUDIO_OUTPUT_GET_DSP_STATE_ID */
+	uint8_t cmd[9] = { [4] = 233 };                  /* CMD_AUDIO_OUTPUT_GET_DSP_STATE_ID */
 	int got = aoc_audio_cmd("audio_output_control", cmd, sizeof(cmd));
-	if (got >= 0) {
+	if (got >= 0 && (int16_t)aoc_get16(cmd + 6) < 0) {
+		lynx_tlog("lynx aoc: GET_DSP_STATE failed: reply %d\n", (int16_t)aoc_get16(cmd + 6));
+	} else if (got >= 0) {
 		lynx_tlog("lynx aoc: THE AOC ANSWERS: %d bytes, id %u, reply %d, DSP mode %u (0 idle, 1 playback, 2 voice)\n", got,
-		    *(uint16_t *)(cmd + 4), *(int16_t *)(cmd + 6), cmd[8]);
+		    aoc_get16(cmd + 4), (int16_t)aoc_get16(cmd + 6), cmd[8]);
 	} else if (!svc) {
 		lynx_tlog("lynx aoc: no audio_output_control service (the firmware has no audio?)\n");
 	}
@@ -833,17 +918,20 @@ aoc_stream(bool on, vm_offset_t svc, vm_offset_t r, vm_offset_t ring, uint32_t s
 	if (!on) {
 		src[9] = 0;
 		bind[10] = 0;
-		return aoc_out_cmd("SOURCE off", src, sizeof(src), 201) & aoc_out_cmd("BIND2 off", bind, sizeof(bind), 271);
+		/* Stop before unbinding; still attempt both commands if the first fails. */
+		bool stopped = aoc_out_cmd("SOURCE off", src, sizeof(src), 201);
+		bool unbound = aoc_out_cmd("BIND2 off", bind, sizeof(bind), 271);
+		return stopped && unbound;
 	}
 	if (rd(r, 20) != 0) {                           /* aoc_ring_reset_write_pointer */
 		wr(r, 12, rd(r, 12) + size - rd(r, 20));
 		wr(r, 20, 0);
 	}
-	*(uint32_t *)(ep + 12) = 48000;
+	aoc_put32(ep + 12, 48000);
 	ep[20] = 2; ep[21] = 1; ep[22] = 5; ep[23] = 1; ep[25] = (uint8_t)aocep; ep[26] = 1; ep[27] = 0;     /* as aoc_play's */
 	ep2[8] = (uint8_t)aocep;
-	*(uint32_t *)(ep2 + 9) = buffer;
-	*(uint32_t *)(ep2 + 13) = BLOCK_BYTES;
+	aoc_put32(ep2 + 9, buffer);
+	aoc_put32(ep2 + 13, BLOCK_BYTES);
 	bind[10] = 1;
 	src[9] = 1;
 	aoc_sink_mode();
@@ -851,7 +939,9 @@ aoc_stream(bool on, vm_offset_t svc, vm_offset_t r, vm_offset_t ring, uint32_t s
 	    !aoc_out_cmd("BIND2 to the speaker", bind, sizeof(bind), 271)) {
 		return false;
 	}
-	(void)aoc_volume((uint8_t)aocep, 0);
+	if (!aoc_volume((uint8_t)aocep, 0)) {
+		return false;
+	}
 	aoc_ring_put(svc, r, ring, size, silence, BLOCK_BYTES);
 	if (!aoc_out_cmd("SOURCE on", src, sizeof(src), 201)) {
 		return false;
@@ -874,9 +964,10 @@ aoc_sound_thread(__unused void *parameter, __unused wait_result_t result)
 	vm_offset_t svc = aoc_service(svcname);
 	vm_offset_t r = svc ? region(svc, AOC_DOWN) : 0;
 	uint32_t size = r ? rd(r, 4) : 0, period = BLOCK_BYTES, buffer = (size / period) * period;
-	vm_offset_t ring = r ? ipc_base + rd(r, 0) : 0;
+	uint32_t off = r ? rd(r, 0) : 0;
+	vm_offset_t ring = ipc_base + off;
 
-	if (!svc || buffer < 3 * period) {
+	if (!svc || buffer < 3 * period || !aoc_playback_ring(svc, off, size)) {
 		lynx_tlog("lynx aoc: sound: no %s ring to play into (%u bytes)\n", svcname, size);
 		return;
 	}
@@ -892,13 +983,13 @@ aoc_sound_thread(__unused void *parameter, __unused wait_result_t result)
 		hakios_guard_attenuation(g < 17 ? (17 - g) * 8 : 0);
 	}
 	hakios_audio_set_sink("the speakers (the AoC and two CS35L41s, hakios.lynx_aoc.c)", aoc_darwin_sink);
-	lynx_tlog("lynx aoc: sound: WHAT DARWIN PLAYS GOES TO THE SPEAKERS from here on (entry point %u, %s; 48 kHz 16-bit "
+	lynx_tlog("lynx aoc: sound: Darwin sink registered (entry point %u, %s; 48 kHz 16-bit "
 	    "stereo, three 20 ms blocks ahead; the guard's gain %u.%03u dB; the amplifiers %s)\n", aocep, svcname,
-	    aocsound_gain / 8, aocsound_gain % 8 * 125, lynx_amp_speaker ? "on while there is sound (with speaker=1)" :
+	    aocsound_gain / 8, aocsound_gain % 8 * 125, lynx_amp_speaker ? "require amp=2 and speaker=1" :
 	    "NOT BUILT: unheard");
 
 	bool streaming = false, on = false, muted = false, tried = false;
-	uint32_t generation = 0, streams = 0, starts = 0, underruns = 0;
+	uint32_t generation = 0, streams = 0, starts = 0, underruns = 0, start_rx = 0;
 	uint64_t fed = 0, silent = 0, dropped = 0, last_report = now_us(), reported_frames = 0, stream_t0 = 0;
 	for (;;) {
 		uint64_t now = now_us(), sounded = last_sound_us;
@@ -910,16 +1001,19 @@ aoc_sound_thread(__unused void *parameter, __unused wait_result_t result)
 			muted = muted_now;
 			lynx_tlog("lynx aoc: sound: Darwin sets the volume: %s%u.%03u dB under the top\n", muted ? "muted (0), " : "",
 			    below_now / 8, below_now % 8 * 125);
-			hakios_guard_attenuation(muted ? HAKIOS_GUARD_SILENT : 0);
+			/* The CS35L41 gain stays fixed. Apply Darwin's reduction to PCM, not to the guard's power estimate. */
+			hakios_guard_attenuation(0);
+			hakios_guard_monitor(below_now);
 		}
-		bool sound_now = sounded != 0 && now - sounded < 100000;
+		bool sound_now = sounded != 0 && (now < sounded || now - sounded < 100000);
 
 		if (!streaming) {
 			if (sound_now && !muted) {
 				uint64_t t0 = now_us();
 
+				start_rx = rd(r, 16);
 				streaming = aoc_stream(true, svc, r, ring, size, buffer);
-				streams++;
+				streams += streaming;
 				tried = false;
 				stream_t0 = now_us();
 				lynx_tlog("lynx aoc: sound: Darwin plays: the AoC's stream %s in %llu ms\n", streaming ? "is on" : "DID NOT START",
@@ -935,13 +1029,13 @@ aoc_sound_thread(__unused void *parameter, __unused wait_result_t result)
 				dring_tail = head;
 			}
 		}
-		if (streaming) {
+		if (streaming && !muted) {
 			/* the AoC's ring kept three blocks full */
 			uint32_t queued = rd(r, 12) - rd(r, 16);
-			if (queued < period && now - stream_t0 > 100000) {
+			if (queued < period && now >= stream_t0 && now - stream_t0 > 100000) {
 				underruns++;
 			}
-			while (queued + period <= 3 * period) {
+			while (queued <= 2 * period) {
 				uint32_t tail = dring_tail, available = dring_head - tail, n = available < BLOCK_FRAMES ? available : BLOCK_FRAMES;
 
 				__builtin_arm_dmb(0xb);
@@ -963,22 +1057,23 @@ aoc_sound_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 
 			/* the amplifiers: on while there is sound, off after three seconds of silence and while Darwin's volume is 0 */
-			if (lynx_amp_speaker && !on && !tried && !muted && sound_now) {
+			/* Confirm that the DSP is consuming the ring before powering the amps. */
+			if (lynx_amp_speaker && !on && !tried && sound_now && rd(r, 16) != start_rx) {
 				tried = true;           /* (once a stream: they may refuse -- speaker=1 not given) */
 				on = lynx_amp_speaker(1) == 0;
 				starts += on;
 			}
-			if (muted || now - sounded > QUIET_BEFORE_OFF_US) {
-				if (on) {
-					lynx_amp_speaker(0);
-				}
-				aoc_stream(false, svc, r, ring, size, buffer);
-				streaming = false;
-				lynx_tlog("lynx aoc: sound: %s: %sthe AoC's stream is off; what Darwin wrote peaked at %u%% of full scale\n",
-				    muted ? "muted" : "three seconds of silence", on ? "the amplifiers down, " : "", darwin_peak * 100 / 32768);
-				on = false;
-				darwin_peak = 0;
+		}
+		if (streaming && (muted || (now >= sounded && now - sounded > QUIET_BEFORE_OFF_US))) {
+			if (on) {
+				lynx_amp_speaker(0);
 			}
+			aoc_stream(false, svc, r, ring, size, buffer);
+			streaming = false;
+			lynx_tlog("lynx aoc: sound: %s: %sthe AoC's stream is off; what Darwin wrote peaked at %u%% of full scale\n",
+			    muted ? "muted" : "three seconds of silence", on ? "the amplifiers down, " : "", darwin_peak * 100 / 32768);
+			on = false;
+			darwin_peak = 0;
 		}
 		if (now - last_report >= 10000000 && darwin_frames != reported_frames) {
 			lynx_tlog("lynx aoc: sound: from Darwin %llu frames; %llu fed to the AoC (%llu of silence), %llu dropped while "
@@ -987,7 +1082,7 @@ aoc_sound_thread(__unused void *parameter, __unused wait_result_t result)
 			reported_frames = darwin_frames;
 			last_report = now;
 		}
-		delay(5000);
+		delay_for_interval(streaming ? 5 : 25, NSEC_PER_MSEC);
 	}
 }
 
@@ -1037,17 +1132,6 @@ aoc_disk_file(uint64_t *size)
 	return data;
 }
 
-/* the six System MMU windows the firmware's image header lists, before we have read it (its own copy says the same;
- * keeping them here means the SysMMU can be installed before the GSA load, as stock does). */
-static const uint32_t sysmmu_windows[6][3] = {
-	{ 0x98000000u, 0x94000000u, 0 },     /* the carve-out, 48 MiB */
-	{ 0x9b000000u, 0x97000000u, 0 },     /* xhci-dma, 4 MiB */
-	{ 0x9e000000u, 0x18200000u, 0 },     /* APM/AoC mailboxes, 2 MiB */
-	{ 0x9e200000u, 0x17c00000u, 0 },     /* the GSA block, 1 MiB */
-	{ 0x9e500000u, 0x11200000u, 0 },     /* USB PHY/dwc3, 1 MiB */
-	{ 0x9e300000u, 0x40000000u, 0 },     /* PCIe ch0 outbound, 1 MiB */
-};
-
 static void aoc_boot_image(const uint8_t *f, uint64_t size);
 
 static void
@@ -1086,26 +1170,25 @@ aoc_boot_image(const uint8_t *f, uint64_t size)
 	version[64] = 0;
 	lynx_tlog("lynx aoc: fw/aoc.bin: %llu bytes, auth magic 0x%x generation %u, locked at 0x%x + 0x%x; superbin 0x%x, image "
 	    "0x%x, \"%s\"\n", size, auth_magic, generation, fw_start, fw_size, sb_magic, image_size, version);
-	if (auth_magic != 0x00434f41 || sb_magic != 0xaabbccddu || fw_start != AOC_DRAM_PHYS ||
-	    image_size + 0x10000 > AOC_DRAM_SIZE || size - AOC_AUTH_HEADER_SIZE > image_size) {
+	if (auth_magic != 0x00434f41 || (generation != 1 && generation != 2) || sb_magic != 0xaabbccddu ||
+	    fw_start != AOC_DRAM_PHYS || fw_size != image_size || (image_size & 7) || !sysmmu_matches(cfg) ||
+	    image_size > AOC_DRAM_SIZE - 0x10000 || size - AOC_AUTH_HEADER_SIZE > image_size) {
 		lynx_tlog("lynx aoc: not an image this driver knows how to load\n");
 		return;
 	}
 
 	/* request_aoc_on: BLK_AOC's power (the APM turns it on; the acknowledge is the AoC's state) */
 	wr(aoc_req, 0, 1);
-	for (int ms = 0; ms < 100; ms++) {
+	for (int ms = 0; ms < 2000; ms += 10) {
 		if (rd(aoc_req, 0x40) != 0) {
 			break;
 		}
-		delay(1000);
+		delay_for_interval(10, NSEC_PER_MSEC);
 	}
 	lynx_tlog("lynx aoc: aoc_req 1, the AoC's acknowledge 0x%x\n", rd(aoc_req, 0x40));
 
-	aoc_s2mpu_open();
-	sysmmu_install(&sysmmu_windows[0][0], 6);
-	if (!lynx_trusty_aoc_cmd) {
-		lynx_tlog("lynx aoc: no Trusty client (lynx_trusty_aoc_cmd is not built): the AoC cannot be started on gs201\n");
+	if (!rd(aoc_req, 0x40)) {
+		lynx_tlog("lynx aoc: power request timed out; not loading\n");
 		return;
 	}
 	{
@@ -1125,6 +1208,10 @@ aoc_boot_image(const uint8_t *f, uint64_t size)
 		lynx_tlog("lynx aoc: the AoC is not inactive (%u): not loaded again\n", state);
 		return;
 	}
+	if (!sysmmu_install()) {
+		return;
+	}
+	aoc_s2mpu_open();
 
 	/* the body at the carve-out's start (aligned 64-bit stores), the IPC area cleared */
 	vm_offset_t dram = carveout_map();
@@ -1169,6 +1256,7 @@ aoc_boot_image(const uint8_t *f, uint64_t size)
 	    (size - AOC_AUTH_HEADER_SIZE) >> 20, hdr_pa);
 	if (!gsa_s2mpu_open(true)) {
 		lynx_tlog("lynx aoc: the GSA's S2MPU not opened: the load will not authenticate\n");
+		return;
 	}
 	if (gsa_request_ms(GSA_MB_CMD_LOAD_AOC_FW_IMG, args, 4, rsp, &n, &err, 20000) != 0 || err != 0) {
 		lynx_tlog("lynx aoc: THE GSA REFUSED THE IMAGE: error %u (1 invalid args, 2 auth failed, 3 busy, 4 running, 5 resources)\n",
@@ -1207,7 +1295,7 @@ aoc_boot_image(const uint8_t *f, uint64_t size)
 		p[5 + 3 * i] = kv[i][1];
 	}
 	__builtin_arm_dsb(0xf);
-	lynx_tlog("lynx aoc: parameters written (chip type %u revision 0x%x); the AoC started through the GSA\n", chip_type,
+	lynx_tlog("lynx aoc: parameters written (chip type %u revision 0x%x); requesting start through the GSA\n", chip_type,
 	    chip_rev);
 
 	if (lynx_trusty_aoc_cmd(GSA_AOC_START, &state) != 0) {      /* GSA_AOC_START */
@@ -1236,8 +1324,6 @@ aoc_boot_image(const uint8_t *f, uint64_t size)
 			if (aocep > 6) {
 				aocep = 0;
 			}
-			uint32_t play = 0;
-			PE_parse_boot_argn("aocplay", &play, sizeof(play));
 			if (PE_parse_boot_argn("aocplay", &aocplay, sizeof(aocplay)) && aocplay != 0) {
 				PE_parse_boot_argn("aocplay_amp", &aocplay_amp, sizeof(aocplay_amp));
 				if (aocplay_amp > 32767) {
@@ -1249,14 +1335,14 @@ aoc_boot_image(const uint8_t *f, uint64_t size)
 					aocplay_hz = 440;
 				}
 				PE_parse_boot_argn("aocplay_matrix", &aocplay_matrix, sizeof(aocplay_matrix));
-				lynx_tlog("lynx aoc: aocplay: a %u Hz tone for %u s, peak as aocplay_amp%s\n", aocplay_hz, aocplay,
+				lynx_tlog("lynx aoc: aocplay: a %u Hz tone for %u s, peak %u%s\n", aocplay_hz, aocplay, aocplay_amp,
 				    aocplay_lr ? ", left only and right only by turns" : ", both sides");
 				aoc_play();
 			}
 			if (!PE_parse_boot_argn("aocsound", &aocsound, sizeof(aocsound))) {
 				uint32_t speaker = 0;
 
-				if (PE_parse_boot_argn("speaker", &speaker, sizeof(speaker)) && speaker != 0) {
+				if (PE_parse_boot_argn("speaker", &speaker, sizeof(speaker)) && speaker == 1) {
 					aocsound = 1;
 				}
 			}
@@ -1287,7 +1373,7 @@ lynx_aoc_start(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	lynx_tlog("lynx aoc: GSA mailbox: INTMR0 0x%x INTSR0 0x%x INTMSR0 0x%x; SR0-3 0x%x 0x%x 0x%x 0x%x\n", rd(gsa, MBOX_INTMR0),
 	    rd(gsa, MBOX_INTSR0), rd(gsa, MBOX_INTMSR0), rd(gsa, MBOX_SR(0)), rd(gsa, MBOX_SR(1)), rd(gsa, MBOX_SR(2)),
 	    rd(gsa, MBOX_SR(3)));
-	if (gsa_request(GSA_MB_CMD_GET_CHIP_ID, NULL, 0, rsp, &n, &err) == 0) {
+	if (gsa_request(GSA_MB_CMD_GET_CHIP_ID, NULL, 0, rsp, &n, &err) == 0 && err == 0 && n > 0) {
 		lynx_tlog("lynx aoc: THE GSA ANSWERS: chip id (%u words) %08x %08x %08x %08x\n", n, n > 0 ? rsp[0] : 0, n > 1 ? rsp[1] : 0,
 		    n > 2 ? rsp[2] : 0, n > 3 ? rsp[3] : 0);
 	}
@@ -1298,23 +1384,10 @@ lynx_aoc_start(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	if (mode < 2) {
 		return;
 	}
-	/*
-	 * aoc=2: a look 6 MiB into the carve-out, where a running firmware keeps its control block by default. One word, and
-	 * only there: on gs201 the carve-out is no-map, and after a load the body is locked against every other master.
-	 */
-	vm_offset_t ipc = ml_io_map(AOC_DRAM_PHYS + (6u << 20), 0x1000);
-
-	if (!ipc) {
-		lynx_tlog("lynx aoc: 6 MB into the carve-out could not be mapped\n");
-		return;
-	}
-	uint32_t magic = rd(ipc, 0);
-
-	lynx_tlog("lynx aoc: 6 MB into the carve-out: 0x%08x%s\n", magic, magic == AOC_MAGIC ? " -- AN IPC BLOCK" : "");
-	if (magic == AOC_MAGIC) {
-		lynx_tlog("lynx aoc: fw_version 0x%x hw_version 0x%x status 0x%x, %u services of %u bytes at +0x%x\n", rd(ipc, 4),
-		    rd(ipc, 8), rd(ipc, 12), rd(ipc, 24), rd(ipc, 28), rd(ipc, 32));
-	}
+	/* On lynx +6 MiB is inside the locked firmware body. Query the secure client instead. */
+	uint32_t state = ~0u;
+	int rc = lynx_trusty_aoc_cmd(GSA_AOC_GET_STATE, &state);
+	lynx_tlog("lynx aoc: Trusty GET_STATE: rc %d, state %u (0 inactive, 1 loaded, 2 running)\n", rc, state);
 }
 
 __startup_func
@@ -1324,7 +1397,7 @@ lynx_aoc_init(void)
 	static thread_call_t start;
 	uint64_t deadline;
 
-	if (!PE_parse_boot_argn("aoc", &mode, sizeof(mode)) || mode == 0) {
+	if (!PE_parse_boot_argn("aoc", &mode, sizeof(mode)) || mode == 0 || mode > 3) {
 		return;
 	}
 	aoc_req = ml_io_map(AOC_REQ_PHYS, 0x1000);
@@ -1338,7 +1411,7 @@ lynx_aoc_init(void)
 	}
 	start = thread_call_allocate(lynx_aoc_start, NULL);
 	/* (aoc=3 at 25 s: after the USB log is up -- a load that killed the kernel at 3 s would leave no line of it) */
-	clock_interval_to_deadline(mode >= 3 ? 25 : 3, NSEC_PER_SEC, &deadline);
+	clock_interval_to_deadline(mode == 3 ? 25 : mode == 2 ? 8 : 3, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(start, deadline);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, lynx_aoc_init);

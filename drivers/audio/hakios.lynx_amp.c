@@ -1,8 +1,8 @@
 /*
  * The Pixel 7a's speaker amplifiers: two Cirrus Logic CS35L41s on the SPI controller at 0x10960000 (USI7 of PERIC0),
- * the left one on the controller's own chip select (gpp14-3), the right one ("R", cirrus,right-channel-amp) on a GPIO
- * one (gpp22-1). The AoC drives their audio over its TDM_0 port (DSP-A, 4 slots of 32 bits, 16-bit stereo at 48 kHz: a
- * 6.144 MHz bit clock); this driver is their control side. Only with boot-arg amp=N.
+ * both selected by GPIO (left gpp14-3, right gpp22-1). The AoC drives their audio over its TDM_0 port
+ * (DSP-A, 4 slots of 32 bits, 16-bit stereo at 48 kHz: a 6.144 MHz bit clock); this driver is their control side.
+ * Only with boot-arg amp=N.
  *
  *   amp=1  a look: the SPI clock and controller, both chips reset (gpp17-1, gpp25-2), their OTP boot, device and revision ids
  *   amp=2  and set up for the AoC's TDM as Linux's cs35l41 does without its DSP (no firmware: the protection algorithm is
@@ -38,6 +38,9 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
+#ifdef HAKIOS_LYNX_BATTERY
+extern void lynx_gpp25_amp_reset(vm_offset_t bank, bool high);
+#endif
 
 /* ---- the addresses ------------------------------------------------------------------------------------------------ */
 
@@ -60,12 +63,14 @@ extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
 #define RST_R_PHYS              0x10C40000ULL   /* gpp25 of pinctrl@10C40000 (PERIC1) at +0xa0: pin 2 */
 #define RST_R_BANK              0xa0
 #define RST_R_PIN               2
-#define CS_R_PHYS               0x10C40000ULL   /* gpp22 of pinctrl@10C40000 (PERIC1) at +0x40: pin 1 (active low) */
+#define SPI7_BANK               0x1c0           /* gpp14 on PERIC0: SCLK, MOSI, MISO, CS_L */
+#define CS_L_PIN                3
 #define CS_R_BANK               0x40
 #define CS_R_PIN                1
 
 /* s3c64xx SPI */
 #define CH_CFG                  0x00
+#define CLK_CFG                 0x04
 #define MODE_CFG                0x08
 #define CS_REG                  0x0c
 #define INT_EN                  0x10
@@ -75,6 +80,7 @@ extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
 #define PACKET_CNT              0x20
 #define PENDING_CLR             0x24
 #define SWAP_CFG                0x28
+#define FB_CLK                  0x2c
 #define USI_CON                 0xc4
 #define USI_OPTION              0xc8
 #define CH_TXCH_ON              (1u << 0)
@@ -225,14 +231,8 @@ static const struct { uint32_t reg; uint8_t shift, size; } otp_map_1[] = {
 };
 /* 99 entries */
 
-static vm_offset_t spi, cmu, sysreg, rst_l, rst_r, cs_r;
+static vm_offset_t spi, cmu, sysreg, rst_l, rst_r, spi7_pins, cs_r;
 static uint32_t mode;
-/* the controller's chip-select register while the right amplifier (its own chip select a GPIO) is spoken to: Samsung's
- * spi-s3c64xx.c with samsung,spi-chip-select-mode set (AUTO_CS_MODE) writes SIG_INACT | SLAVE_AUTO | NSC_CNT_2; in manual
- * mode with its own select inactive the controller does not clock at all */
-#define CS_AUTO                 (1u << 1)
-#define CS_NSC_CNT_2            (2u << 4)
-static uint32_t cs_reg_right = CS_INACTIVE | CS_AUTO | CS_NSC_CNT_2;
 
 static inline uint32_t
 rd(vm_offset_t a)
@@ -256,6 +256,12 @@ sleep_ms(uint32_t ms)
 static void
 pin_out(vm_offset_t bank, int pin, int level)
 {
+#ifdef HAKIOS_LYNX_BATTERY
+	if (bank == rst_r && pin == RST_R_PIN) {
+		lynx_gpp25_amp_reset(bank, level != 0);
+		return;
+	}
+#endif
 	uint32_t dat = rd(bank + 4);
 
 	wr(bank + 4, level ? (dat | (1u << pin)) : (dat & ~(1u << pin)));
@@ -279,6 +285,13 @@ spi_init(void)
 {
 	uint32_t v;
 
+	/* Preload both selects high before muxing SCLK. Keep CS_L off the controller's automatic select. */
+	pin_out(cs_r, CS_R_PIN, 1);
+	pin_out(spi7_pins, CS_L_PIN, 1);
+	wr(spi7_pins + 8, (rd(spi7_pins + 8) & ~0xffffu) | 0x100u);  /* MISO pull-down */
+	wr(spi7_pins + 12, (rd(spi7_pins + 12) & ~0xffu) | 0x11u); /* SCLK and MOSI drive */
+	wr(spi7_pins, (rd(spi7_pins) & ~0xfffu) | 0x333u);
+
 	wr(sysreg + SYSREG_USI7_MODE, USI_MODE_SPI);
 	wr(spi + USI_CON, rd(spi + USI_CON) & ~USI_CON_RESET);
 	delay(10);
@@ -292,15 +305,17 @@ spi_init(void)
 	wr(spi + CS_REG, CS_INACTIVE);
 	wr(spi + INT_EN, 0);
 	wr(spi + SWAP_CFG, 0);
+	wr(spi + FB_CLK, 1);                   /* samsung,spi-feedback-delay */
 	wr(spi + PENDING_CLR, 0x1f);
 	wr(spi + PENDING_CLR, 0);
 
 	/* the controller answers: a field of MODE_CFG written and read back */
 	wr(spi + MODE_CFG, 0x55u << 5);
 	v = rd(spi + MODE_CFG);
-	wr(spi + MODE_CFG, 0);
-	lynx_tlog("lynx amp: SPI controller at 0x%llx: MODE_CFG read back 0x%x (0x%x written), STATUS 0x%x\n", SPI_PHYS, v,
-	    0x55u << 5, rd(spi + STATUS));
+	wr(spi + MODE_CFG, 0x3ffu << 19);      /* trailing count */
+	wr(spi + CLK_CFG, 0x103u);             /* clock enabled, prescaler 3 */
+	lynx_tlog("lynx amp: SPI controller at 0x%llx: MODE_CFG read back 0x%x (0x%x written), STATUS 0x%x, CLK_CFG 0x%x, "
+	    "FB_CLK 0x%x, gpp14 CON 0x%x\n", SPI_PHYS, v, 0x55u << 5, rd(spi + STATUS), rd(spi + CLK_CFG), rd(spi + FB_CLK), rd(spi7_pins));
 	return v == (0x55u << 5);
 }
 
@@ -310,17 +325,15 @@ spi_transfer(int chip, const uint8_t *tx, uint8_t *rx, uint32_t length)
 {
 	uint32_t sent = 0, got = 0;
 	uint64_t deadline;
+	vm_offset_t bank = chip ? cs_r : spi7_pins;
+	int pin = chip ? CS_R_PIN : CS_L_PIN;
 
 	wr(spi + CH_CFG, CH_SW_RST);
 	wr(spi + CH_CFG, 0);
 	wr(spi + PACKET_CNT, (length & 0xffff) | PACKET_CNT_EN);
 	wr(spi + CH_CFG, CH_TXCH_ON | CH_RXCH_ON);
-	if (chip == 0) {
-		wr(spi + CS_REG, 0);
-	} else {
-		pin_out(cs_r, CS_R_PIN, 0);
-		wr(spi + CS_REG, cs_reg_right);
-	}
+	pin_out(bank, pin, 0);
+	wr(spi + CS_REG, 0);                   /* clock the transfer; the actual select is GPIO */
 	clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
 	while (got < length && mach_absolute_time() < deadline) {
 		while (sent < length && sent - got < FIFO_INFLIGHT) {
@@ -336,12 +349,8 @@ spi_transfer(int chip, const uint8_t *tx, uint8_t *rx, uint32_t length)
 			got++;
 		}
 	}
-	if (chip == 0) {
-		wr(spi + CS_REG, CS_INACTIVE);
-	} else {
-		pin_out(cs_r, CS_R_PIN, 1);
-		wr(spi + CS_REG, CS_INACTIVE);
-	}
+	pin_out(bank, pin, 1);
+	wr(spi + CS_REG, CS_INACTIVE);
 	wr(spi + CH_CFG, 0);
 	wr(spi + PACKET_CNT, 0);
 	return got == length;
@@ -419,7 +428,9 @@ amp_otp_unpack(int chip)
 		}
 		if (otp_map_1[i].reg != 0) {
 			uint32_t mask = (uint32_t)(((1ull << size) - 1) << otp_map_1[i].shift);
-			amp_update(chip, otp_map_1[i].reg, mask, val << otp_map_1[i].shift);
+			if (!amp_update(chip, otp_map_1[i].reg, mask, val << otp_map_1[i].shift)) {
+				return -1;
+			}
 			written++;
 		}
 	}
@@ -456,6 +467,10 @@ amp_setup(int chip)
 	amp_write(chip, L41_DSP1_CCM_CORE_CTRL, 0);
 	int trims = amp_otp_unpack(chip);
 	amp_test_key(chip, false);
+	if (trims <= 0) {
+		lynx_tlog("lynx amp: %s: OTP trim transfer failed; not set up\n", name);
+		return false;
+	}
 
 	/* GPIO1 an input (unused), GPIO2 the interrupt line, push-pull active low; the critical interrupts unmasked */
 	amp_update(chip, L41_GPIO1_CTRL1, L41_GPIO_POL_MASK | L41_GPIO_DIR_MASK, L41_GPIO_DIR_MASK);
@@ -501,7 +516,9 @@ amp_setup(int chip)
 	amp_update(chip, L41_SP_ENABLES, L41_ASP_RX1_EN_MASK, L41_ASP_RX1_EN_MASK);
 	amp_update(chip, L41_DAC_PCM1_SRC, L41_ASP_SOURCE_MASK, L41_DACPCM_ASPRX1);
 	amp_update(chip, L41_PWR_CTRL3, L41_CLASSH_EN_MASK, L41_CLASSH_EN_MASK);
-	amp_update(chip, L41_AMP_DIG_VOL_CTRL, L41_AMP_VOL_PCM_MASK, 0);
+	if (!amp_update(chip, L41_AMP_DIG_VOL_CTRL, L41_AMP_VOL_PCM_MASK, 0)) {
+		return false;
+	}
 	{
 		/* the analog gain: the least (0: 0.5 dB) unless amp_gain=N (0-20, 0.5 dB + N dB; Android's mixer: 17) */
 		uint32_t gain = 0;
@@ -510,7 +527,12 @@ amp_setup(int chip)
 		if (gain > 20) {
 			gain = 0;
 		}
-		amp_update(chip, L41_AMP_GAIN_CTRL, L41_AMP_GAIN_PCM_MASK, gain << L41_AMP_GAIN_PCM_SHIFT);
+		uint32_t actual;
+		if (!amp_update(chip, L41_AMP_GAIN_CTRL, L41_AMP_GAIN_PCM_MASK, gain << L41_AMP_GAIN_PCM_SHIFT) ||
+		    !amp_read(chip, L41_AMP_GAIN_CTRL, &actual) || (actual & L41_AMP_GAIN_PCM_MASK) != gain << L41_AMP_GAIN_PCM_SHIFT) {
+			lynx_tlog("lynx amp: %s: gain not confirmed; not set up\n", name);
+			return false;
+		}
 	}
 
 	uint32_t fmt = 0, slots = 0, pll = 0, pwr2 = 0, src = 0;
@@ -548,18 +570,21 @@ int lynx_amp_speaker(int on);
 int
 lynx_amp_speaker(int on)
 {
-	static bool said;
+	static bool said, powered;
 
 	if (!amps_ready) {
 		return -1;
 	}
-	if (on && !speaker_allowed) {
+	if (on && speaker_allowed != 1) {
 		/* nothing audible unless asked for: the speakers only with speaker=1 on the command line */
 		if (!said) {
 			said = true;
 			lynx_tlog("lynx amp: asked to play, but speaker=1 is not given: the amplifiers stay off (silent)\n");
 		}
 		return -1;
+	}
+	if (powered == (on != 0)) {
+		return 0;                       /* no new PUP_DONE/PDN_DONE without a transition */
 	}
 	for (int chip = 0; chip < 2; chip++) {
 		uint32_t st = 0;
@@ -569,37 +594,55 @@ lynx_amp_speaker(int on)
 			amp_test_key(chip, true);
 			amp_write(chip, 0x2084, 0x002f1aa0);    /* cs35l41_pup_patch */
 			amp_test_key(chip, false);
-			amp_update(chip, L41_PWR_CTRL1, L41_GLOBAL_EN_MASK, 1);
+			if (!amp_update(chip, L41_PWR_CTRL1, L41_GLOBAL_EN_MASK, 1)) {
+				goto failed;
+			}
 			for (ms = 0; ms < 100; ms++) {
-				if (amp_read(chip, L41_IRQ1_STATUS1, &st) && (st & L41_PUP_DONE_MASK)) {
+				if (!amp_read(chip, L41_IRQ1_STATUS1, &st) || (st & (L41_AMP_SHORT_ERR | L41_TEMP_ERR | L41_TEMP_WARN |
+				    L41_BST_OVP_ERR | L41_BST_SHORT_ERR | L41_BST_DCM_UVP_ERR))) {
+					goto failed;
+				}
+				if (st & L41_PUP_DONE_MASK) {
 					break;
 				}
 				sleep_ms(1);
 			}
-			amp_write(chip, L41_IRQ1_STATUS1, L41_PUP_DONE_MASK);
-			amp_update(chip, L41_PWR_CTRL2, L41_AMP_EN_MASK, L41_AMP_EN_MASK);
-			lynx_tlog("lynx amp: %s: powered up (%s after %d ms)\n", chip ? "right" : "left",
-			    (st & L41_PUP_DONE_MASK) ? "PUP_DONE" : "NO PUP_DONE", ms);
+			if (!(st & L41_PUP_DONE_MASK) || !amp_write(chip, L41_IRQ1_STATUS1, L41_PUP_DONE_MASK) ||
+			    !amp_update(chip, L41_PWR_CTRL2, L41_AMP_EN_MASK, L41_AMP_EN_MASK)) {
+				goto failed;
+			}
+			lynx_tlog("lynx amp: %s: powered up (PUP_DONE after %d ms)\n", chip ? "right" : "left", ms);
 			amp_say_status(chip, "on");
 		} else {
 			amp_say_status(chip, "before off");
-			amp_update(chip, L41_PWR_CTRL2, L41_AMP_EN_MASK, 0);
-			amp_update(chip, L41_PWR_CTRL1, L41_GLOBAL_EN_MASK, 0);
+			if (!amp_update(chip, L41_PWR_CTRL2, L41_AMP_EN_MASK, 0) || !amp_update(chip, L41_PWR_CTRL1, L41_GLOBAL_EN_MASK, 0)) {
+				goto failed;
+			}
 			for (ms = 0; ms < 100; ms++) {
 				if (amp_read(chip, L41_IRQ1_STATUS1, &st) && (st & L41_PDN_DONE_MASK)) {
 					break;
 				}
 				sleep_ms(1);
 			}
-			amp_write(chip, L41_IRQ1_STATUS1, L41_PDN_DONE_MASK);
+			if (!(st & L41_PDN_DONE_MASK) || !amp_write(chip, L41_IRQ1_STATUS1, L41_PDN_DONE_MASK)) {
+				goto failed;
+			}
 			amp_test_key(chip, true);
 			amp_write(chip, 0x2084, 0x002f1aa3);    /* cs35l41_pdn_patch */
 			amp_test_key(chip, false);
-			lynx_tlog("lynx amp: %s: powered down (%s after %d ms)\n", chip ? "right" : "left",
-			    (st & L41_PDN_DONE_MASK) ? "PDN_DONE" : "NO PDN_DONE", ms);
+			lynx_tlog("lynx amp: %s: powered down (PDN_DONE after %d ms)\n", chip ? "right" : "left", ms);
 		}
 	}
+	powered = on != 0;
 	return 0;
+
+failed:
+	/* The other channel may already be on. Reset both even if SPI itself failed. */
+	pin_out(rst_l, RST_L_PIN, 0);
+	pin_out(rst_r, RST_R_PIN, 0);
+	amps_ready = false;
+	lynx_tlog("lynx amp: power-%s failed; both amplifiers held in reset\n", on ? "up" : "down");
+	return -1;
 }
 
 /*
@@ -615,10 +658,12 @@ lynx_amp_variant(int k)
 	static const char *what[] = { "as set up", "as set up (DSP-A, 32-bit, left slot 0 / right slot 1)", "I2S",
 		                      "slots 2 and 3", "SCLK inverted", "LRCLK inverted", "16-bit slots and words" };
 
-	if (!amps_ready || !speaker_allowed) {
+	if (!amps_ready || speaker_allowed != 1) {
 		return -1;
 	}
-	lynx_amp_speaker(0);
+	if (lynx_amp_speaker(0) != 0) {
+		return -1;
+	}
 	for (int chip = 0; chip < 2; chip++) {
 		uint32_t fmt = 0, inv = 0, width = 32, wl = 32, slots = chip ? 0x0001 : 0x0100;
 
@@ -647,38 +692,28 @@ amp_identify(int chip)
 	uint32_t st4 = 0, st3 = 0, devid = 0, revid = 0, otpid = 0;
 	int waited;
 
-	if (chip == 1) {
-		/* which chip-select register value lets the right amplifier answer (alone): each tried for its device id */
-		static const uint32_t tries[] = { CS_INACTIVE | CS_AUTO | CS_NSC_CNT_2, CS_AUTO | CS_NSC_CNT_2, CS_AUTO, 0 };
-		for (unsigned t = 0; t < sizeof(tries) / sizeof(tries[0]); t++) {
-			cs_reg_right = tries[t];
-			devid = 0xdeadbeef;
-			bool ok = amp_read(chip, CS35L41_DEVID, &devid);
-			lynx_tlog("lynx amp: right, CS_REG 0x%x while selected: %s, device id 0x%x\n", tries[t],
-			    ok ? "transfer done" : "TRANSFER TIMED OUT", devid);
-			if (ok && (devid == CS35L41_CHIP_ID || devid == CS35L41R_CHIP_ID)) {
-				break;
-			}
-		}
-		lynx_tlog("lynx amp: pins: gpp22 (right's chip select) CON 0x%x DAT 0x%x, gpp17 (left's reset) CON 0x%x DAT 0x%x, gpp25 "
-		    "(right's reset) CON 0x%x DAT 0x%x\n", rd(cs_r), rd(cs_r + 4), rd(rst_l), rd(rst_l + 4), rd(rst_r), rd(rst_r + 4));
-	}
 	for (waited = 0; waited < 100; waited++) {
-		if (amp_read(chip, CS35L41_IRQ1_STATUS4, &st4) && (st4 & CS35L41_OTP_BOOT_DONE)) {
+		if (!amp_read(chip, CS35L41_IRQ1_STATUS4, &st4)) {
+			lynx_tlog("lynx amp: %s: SPI transfer timed out\n", name);
+			return false;
+		}
+		if (st4 & CS35L41_OTP_BOOT_DONE) {
 			break;
 		}
 		sleep_ms(1);
 	}
-	amp_read(chip, CS35L41_IRQ1_STATUS3, &st3);
-	amp_read(chip, CS35L41_DEVID, &devid);
-	amp_read(chip, CS35L41_REVID, &revid);
-	amp_read(chip, CS35L41_OTPID, &otpid);
+	if (!amp_read(chip, CS35L41_IRQ1_STATUS3, &st3) || !amp_read(chip, CS35L41_DEVID, &devid) ||
+	    !amp_read(chip, CS35L41_REVID, &revid) || !amp_read(chip, CS35L41_OTPID, &otpid)) {
+		lynx_tlog("lynx amp: %s: could not read identification registers\n", name);
+		return false;
+	}
 	lynx_tlog("lynx amp: %s: OTP boot %s after %d ms (IRQ1_STATUS4 0x%x, STATUS3 0x%x%s), device id 0x%x (%s), revision 0x%x "
 	    "(metal %u), OTP id 0x%x\n", name, (st4 & CS35L41_OTP_BOOT_DONE) ? "done" : "NOT DONE", waited, st4, st3,
 	    (st3 & CS35L41_OTP_BOOT_ERR) ? ": OTP BOOT ERROR" : "", devid,
 	    devid == CS35L41_CHIP_ID ? "a CS35L41" : devid == CS35L41R_CHIP_ID ? "a CS35L41R" : "not a CS35L41",
 	    revid, revid & 0xf, otpid & 0xf);
-	return devid == CS35L41_CHIP_ID || devid == CS35L41R_CHIP_ID;
+	return (st4 & CS35L41_OTP_BOOT_DONE) && !(st3 & CS35L41_OTP_BOOT_ERR) &&
+	       (devid == CS35L41_CHIP_ID || devid == CS35L41R_CHIP_ID);
 }
 
 static void
@@ -689,7 +724,6 @@ lynx_amp_start(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		lynx_tlog("lynx amp: the SPI controller does not answer; stopping\n");
 		return;
 	}
-	pin_out(cs_r, CS_R_PIN, 1);                     /* the right amplifier's chip select inactive */
 	pin_out(rst_l, RST_L_PIN, 0);                   /* both in reset (cs35l41_probe: GPIOD_OUT_LOW, 2 ms) */
 	pin_out(rst_r, RST_R_PIN, 0);
 	sleep_ms(3);
@@ -698,7 +732,7 @@ lynx_amp_start(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	sleep_ms(3);
 	bool l = amp_identify(0), r = amp_identify(1);
 	lynx_tlog("lynx amp: %s\n", l && r ? "BOTH SPEAKER AMPLIFIERS ANSWER" : "an amplifier did not answer");
-	if (mode >= 2 && l && r && amp_setup(0) && amp_setup(1)) {
+	if (mode == 2 && l && r && amp_setup(0) && amp_setup(1)) {
 		amps_ready = true;
 		lynx_tlog("lynx amp: both set up for the AoC's TDM_0, powered down until lynx_amp_speaker(1)\n");
 	}
@@ -711,23 +745,23 @@ lynx_amp_init(void)
 	static thread_call_t start;
 	uint64_t deadline;
 
-	if (!PE_parse_boot_argn("amp", &mode, sizeof(mode)) || mode == 0) {
+	if (!PE_parse_boot_argn("amp", &mode, sizeof(mode)) || mode == 0 || mode > 2) {
 		return;
 	}
 	PE_parse_boot_argn("speaker", &speaker_allowed, sizeof(speaker_allowed));
 	spi = ml_io_map(SPI_PHYS, 0x1000);
-	cmu = ml_io_map(CMU_PHYS, 0x2000);
+	cmu = ml_io_map(CMU_PHYS, 0x4000);
 	sysreg = ml_io_map(SYSREG_PHYS, 0x1000);
 	rst_l = ml_io_map(RST_L_PHYS, 0x1000);
 	rst_r = ml_io_map(RST_R_PHYS, 0x1000);
-	cs_r = ml_io_map(CS_R_PHYS, 0x1000);
-	if (!spi || !cmu || !sysreg || !rst_l || !rst_r || !cs_r) {
+	if (!spi || !cmu || !sysreg || !rst_l || !rst_r) {
 		lynx_tlog("lynx amp: could not map its registers\n");
 		return;
 	}
+	spi7_pins = rst_l + SPI7_BANK;
+	cs_r = rst_r + CS_R_BANK;
 	rst_l += RST_L_BANK;
 	rst_r += RST_R_BANK;
-	cs_r += CS_R_BANK;
 	start = thread_call_allocate(lynx_amp_start, NULL);
 	clock_interval_to_deadline(20, NSEC_PER_SEC, &deadline);       /* after the USB log is up */
 	thread_call_enter_delayed(start, deadline);

@@ -41,17 +41,20 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern void clean_dcache(vm_offset_t addr, unsigned count, int phys);
 extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 /* Every lynx driver logs through the touch driver's lynx_tlog (printf and the ramoops console). */
 extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
+extern void lynx_power_key_acpm_ready(void);
 
 /* ---- the PCIe root complex channel 1, as the FDT /pcie@14520000 lays it out ---- */
 #define ELBI            0x14520000ull
@@ -183,7 +186,11 @@ extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
 #define S2MPU_VER_9             0x20000000u
 #define S2MPU_L1ENTRY_1G_RW     (3u << 1)      /* L1ENTRY_ATTR_1G(MPT_PROT_RW): bits 2:1 = 3 */
 
-/* ---- the PCIe System MMU (exynos-pcie-iommu.h: SysMMU v8, VID 0) ---- */
+/* ---- PCIe SysMMU v8: /sysmmu@145C0000 has pcie-vid-num = 1 on lynx. ---- */
+#define SYSMMU_VM_STRIDE        0x1000
+#define SYSMMU_INT_STATUS       0x060
+#define SYSMMU_FAULT_VA_LOW     0x1010
+#define SYSMMU_FAULT_INFO       0x1014
 #define SYSMMU_CTRL             0x000
 #define SYSMMU_CFG              0x004
 #define SYSMMU_CTRL_ENABLE      (0x5)          /* the driver's CTRL_ENABLE (enable, the mode the kernel uses) */
@@ -206,21 +213,29 @@ extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
 /* CMU gates and QCHs of the block, as tspi.c / the probe switch them: bit 20 MANUAL, bit 21 CG_VAL */
 static const uint16_t gates[] = {
 	0x2008,         /* PCIE_003 PHY_REFCLK_IN */
+	/* Channel 1 is the x1 GEN4B controller. Offsets from qkuz's lynx Wi-Fi port. */
+	0x200c, 0x2060, 0x2064, 0x2068, 0x206c, /* PCIE_004 reference, DBI, master, slave, APB */
+	0x2080, 0x2020, 0x2024, 0x209c, 0x20a0, /* IA, SSMT and QE */
+	0x20d8, 0x20dc, 0x20e0, 0x20e4,        /* UASC_PCIE_GEN4B */
 	0x2050, 0x2054, 0x2058, 0x205c,     /* G4X2 DBI / MSTR / SLV ACLK, SUB_CTRL APB */
 	0x2070, 0x2074, 0x2078,     /* PCS_PMA UDBG / PIPE_PAL / PHY APB */
 	0x202c,         /* AS_APB_PCIEPHY */
 	0x2094, 0x2098,         /* QE_PCIE_GEN4A */
 	0x20c8, 0x20cc, 0x20d0, 0x20d4,     /* UASC_PCIE_GEN4A DBI / SLV */
 };
-static const uint16_t qchs[] = { 0x3000, 0x3040, 0x3048, 0x3050, 0x3058, 0x305c, 0x3060, 0x3074, 0x309c, 0x30a0 };
+static const uint16_t qchs[] = {
+	0x3000, /* leave REF0 alone */
+	0x3004, 0x3044, 0x304c, 0x3054, 0x3068, 0x3078, 0x308c, 0x30a4, 0x30a8,
+	0x3040, 0x3048, 0x3050, 0x3058, 0x305c, 0x3060, 0x3074, 0x309c, 0x30a0,
+};
 
 /* the DMA gates' own clocks (the probe gates these before touching S2MPU/SysMMU) */
 static const uint16_t dma_gates[] = { 0x20c0, 0x2028, 0x20b8, 0x20bc };
 static const uint16_t dma_qchs[] = { 0x3090, 0x3094, 0x3084 };
 
 static uint32_t steps, step;
-static vm_offset_t elbi, phy, dbi, pcs, cmu, cmutop, pmu, gph2, s2mpu, sysmmu;
-static bool link_up;            /* set by step 1; steps 2..4 touch the chip's bar only if it is */
+static vm_offset_t elbi, phy, dbi, atu, cfg_va, bar0_va, pcs, cmu, cmutop, pmu, gph2, s2mpu, sysmmu;
+static bool link_up, endpoint_found, bar_ready, pins_active, phy_active;
 /* what step 1 found and changed, to be put back by teardown (the probe restores all of it) */
 static uint32_t saved_con, saved_dat, saved_pud, saved_opt;
 static bool saved_bypassed;
@@ -782,11 +797,27 @@ establish_link(void)
 	return val == S_L0;
 }
 
-/* ---- step 1: rails, clocks, SMC bypass, pins, link, bar0 and the outbound viewport ---- */
+/* ---- step 1: rails, clocks, PHY, pins, link, bar0 and the outbound viewport ---- */
+static bool
+release_phy(void)
+{
+	if (!(rd(pmu + 0x3ec4) & 1u)) {
+		lynx_tlog("lynx_wifi: 1: PHY isolation is on: asking EL3 for bypass\n");
+		lynx_tlog("lynx_wifi: 1: smc returns %d\n", smc_priv_reg(PMU + 0x3ec4, 0x1, 0x1));
+		delay(1000);
+		saved_bypassed = (rd(pmu + 0x3ec4) & 1u) != 0;
+		lynx_tlog("lynx_wifi: 1: pmu+0x3ec4 now 0x%x\n", rd(pmu + 0x3ec4));
+		return saved_bypassed;
+	}
+	return true;
+}
+
 static void
 lynx_wifi_step1(void)
 {
-	uint32_t opt, con, dat, pud;
+	uint32_t opt, con, dat, pud, id, command, bar;
+	uint32_t cold = 0, bt = 0, saved_pull = 0;
+	vm_offset_t uart_pins = 0;
 
 	if (!announce(1, "the rails, clocks, PHY and link")) {
 		return;
@@ -809,6 +840,8 @@ lynx_wifi_step1(void)
 		lynx_tlog("lynx_wifi: 1: a PHY rail is off and was not switched on: stopping\n");
 		return;
 	}
+	/* On transaction failure the channel may still have a late reply. */
+	lynx_power_key_acpm_ready();
 	delay(5000);
 
 	/* the TCXO always-on bits, then the automatic gating of OSCCLK off while the link comes up */
@@ -834,29 +867,51 @@ lynx_wifi_step1(void)
 	}
 	delay(200);
 	lynx_tlog("lynx_wifi: 1: clocks forced on\n");
+	/* On a cold WCN6740 the UART idle levels are sampled at power-on.
+	 * Use weak pulls on inputs only; never drive the controller's TX pins. */
+	PE_parse_boot_argn("wifi_cold", &cold, sizeof(cold));
+	PE_parse_boot_argn("lynx_bt", &bt, sizeof(bt));
+	if (cold && !bt && !(saved_dat & 0x30u)) {
+		vm_offset_t gpio = ml_io_map(0x180d0000ull, 0x1000);
+		if (gpio && !(rd(gpio + 0x60) & 0xffffu)) {
+			uart_pins = gpio + 0x60;
+			saved_pull = rd(uart_pins + 8) & 0xffffu;
+			rmw(uart_pins + 8, 0xffffu, 0x3333u);
+			lynx_tlog("lynx_wifi: 1: cold UART idle 0x%x\n", rd(uart_pins + 4) & 0xf);
+		}
+	}
 
-	/* the PHY isolation: if bit 0 is clear, EL3 must set it (the driver's write is an SMC) */
-	if (!(rd(pmu + 0x3ec4) & 1u)) {
-		lynx_tlog("lynx_wifi: 1: PHY isolation is on: asking EL3 for bypass\n");
-		lynx_tlog("lynx_wifi: 1: smc returns %d\n", smc_priv_reg(pmu + 0x3ec4, 0x1, 0x1));
-		delay(1000);
-		saved_bypassed = (rd(pmu + 0x3ec4) & 1u) != 0;
-		lynx_tlog("lynx_wifi: 1: pmu+0x3ec4 now 0x%x\n", rd(pmu + 0x3ec4));
+	/* On a cold radio, allow both supplies to settle before releasing the PHY. */
+	bool power_first = cold && !bt && !(saved_dat & 0x30u);
+	if (!power_first && !release_phy()) {
+		wr(cmu + 0x800, saved_opt);
+		return;
 	}
 
 	/* the pins (FDT pinctrl "active"): PERST out, CLKREQ function 2 pull-up, buck then WLAN_EN high */
+	pins_active = true;
 	rmw(gph2 + 4, 1u << 0, 0);
 	rmw(gph2, 0xffu, 0x21u);
 	rmw(gph2 + 8, 0xfu << 4, 0x3u << 4);
 	rmw(gph2 + 4, 0, 1u << 5);
 	rmw(gph2, 0xfu << 20, 0x1u << 20);             /* buck high */
-	delay(100000);
+	delay(power_first ? 110000 : 100000);
 	rmw(gph2 + 4, 0, 1u << 4);
 	rmw(gph2, 0xfu << 16, 0x1u << 16);             /* WLAN_EN high */
-	delay(10000);
+	delay(power_first ? 100000 : 10000);
+	if (uart_pins) {
+		rmw(uart_pins + 8, 0xffffu, saved_pull);
+	}
 	lynx_tlog("lynx_wifi: 1: gph2 con 0x%x dat 0x%x\n", rd(gph2), rd(gph2 + 4));
+	if (power_first) {
+		lynx_tlog("lynx_wifi: 1: cold BUCK and WLAN_EN settled before PHY\n");
+		if (!release_phy()) {
+			return;
+		}
+	}
 
 	/* exynos_pcie_rc_poweron: the PHY's power-down cleared, then up to three link tries */
+	phy_active = true;
 	phy_all_pwrdn_clear();
 	lynx_tlog("lynx_wifi: 1: phy power-down cleared\n");
 	for (int tryn = 0; tryn < 3 && !link_up; tryn++) {
@@ -877,31 +932,48 @@ lynx_wifi_step1(void)
 	delay(100000);                                  /* the wait before the first configuration request */
 
 	/* the config viewport (bus 1, device 0, function 0) and the chip's configuration space */
-	wr(dbi + ATU0 + 0x08, (uint32_t)CFG);
-	wr(dbi + ATU0 + 0x0C, 0);
-	wr(dbi + ATU0 + 0x10, (uint32_t)CFG + CFG_SIZE - 1);
-	wr(dbi + ATU0 + 0x14, 1u << 24);
-	wr(dbi + ATU0 + 0x18, 0);
-	wr(dbi + ATU0 + 0x00, 0x4);                     /* PCIE_ATU_TYPE_CFG0 */
-	wr(dbi + ATU0 + 0x04, 1u << 31);
+	wr(atu + 0x08, (uint32_t)CFG);
+	wr(atu + 0x0C, 0);
+	wr(atu + 0x10, (uint32_t)CFG + CFG_SIZE - 1);
+	wr(atu + 0x14, 1u << 24);
+	wr(atu + 0x18, 0);
+	wr(atu + 0x00, 0x4);                     /* PCIE_ATU_TYPE_CFG0 */
+	wr(atu + 0x04, 1u << 31);
 	delay(1000);
-	lynx_tlog("lynx_wifi: 1: wifi vendor/device 0x%x (want 0x110317cb), command/status 0x%x, bar0 0x%x\n", rd(CFG + 0x00),
-	    rd(CFG + 0x04), rd(CFG + 0x10));
+	if (!(rd(atu + 0x04) & (1u << 31))) {
+		lynx_tlog("lynx_wifi: 1: CFG viewport did not enable\n");
+		return;
+	}
+	id = rd(cfg_va);
+	lynx_tlog("lynx_wifi: 1: wifi vendor/device 0x%x (want 0x110317cb), command/status 0x%x, bar0 0x%x\n", id,
+	    rd(cfg_va + 0x04), rd(cfg_va + 0x10));
+	if (id != 0x110317cb) {
+		return;
+	}
+	endpoint_found = true;
 
 	/* bar0 where Android puts it, the bridge's memory window, then the outbound viewport for it */
-	wr(CFG + 0x10, 0x60200000u);
-	wr(CFG + 0x14, 0);
+	wr(cfg_va + 0x10, (uint32_t)BAR0);
+	wr(cfg_va + 0x14, 0);
 	wr(dbi + 0x20, 0x6020u | (0x6030u << 16));
-	wr(dbi + ATU0 + 0x200 + 0x00, 0x0);
-	wr(dbi + ATU0 + 0x200 + 0x08, 0x60000000u);
-	wr(dbi + ATU0 + 0x200 + 0x0C, 0);
-	wr(dbi + ATU0 + 0x200 + 0x10, 0x60000000u + 0x200000u - 1);
-	wr(dbi + ATU0 + 0x200 + 0x14, 0x60000000u);
-	wr(dbi + ATU0 + 0x200 + 0x18, 0);
-	wr(dbi + ATU0 + 0x200 + 0x04, 1u << 31);
-	rmw(CFG + 0x04, 0, 0x2u | 0x4u);                /* memory space, bus master */
+	wr(atu + 0x200 + 0x00, 0x0);
+	wr(atu + 0x200 + 0x08, (uint32_t)BAR0);
+	wr(atu + 0x200 + 0x0C, 0);
+	wr(atu + 0x200 + 0x10, (uint32_t)BAR0 + BAR0_SIZE - 1);
+	wr(atu + 0x200 + 0x14, (uint32_t)BAR0);
+	wr(atu + 0x200 + 0x18, 0);
+	wr(atu + 0x200 + 0x04, 1u << 31);
 	delay(1000);
-	lynx_tlog("lynx_wifi: 1: wifi bar0 now 0x%x, command now 0x%x, rc mem window 0x%x\n", rd(CFG + 0x10), rd(CFG + 0x04),
+	bar = rd(cfg_va + 0x10);
+	if (!(rd(atu + 0x204) & (1u << 31)) || (bar & ~0xfu) != BAR0 || rd(cfg_va + 0x14) != 0) {
+		lynx_tlog("lynx_wifi: 1: invalid BAR0 window (0x%x)\n", bar);
+		return;
+	}
+	/* Leave write-one-to-clear PCI status bits intact for BHI diagnostics. */
+	wr16(cfg_va + 0x04, (uint16_t)(rd(cfg_va + 0x04) | 0x6u));
+	command = rd(cfg_va + 0x04);
+	bar_ready = (command & 0x6u) == 0x6u && command != 0xffffffffu;
+	lynx_tlog("lynx_wifi: 1: wifi bar0 now 0x%x, command now 0x%x, rc mem window 0x%x\n", bar, command,
 	    rd(dbi + 0x20));
 }
 
@@ -909,7 +981,7 @@ lynx_wifi_step1(void)
 static void
 lynx_wifi_step2(void)
 {
-	vm_offset_t bar = BAR0;
+	vm_offset_t bar = bar0_va;
 	uint32_t bhi, bhie;
 
 	if (!announce(2, "the MHI registers")) {
@@ -982,20 +1054,20 @@ s2mpu_open(void)
 
 /*
  * The PCIe System MMU: a 256 KiB first-level table of 1 MiB sections, every one identity-mapped (the chip
- * is handed physical addresses in BHI_IMGADDR, and the MMU translates them 1:1), VID 0 enabled. This is what
+ * is handed physical addresses in BHI_IMGADDR, and the MMU translates them 1:1), VIDs 0 and 1. This is what
  * Android's pcie_iommu_map(dma, dma, ...) ends up as, and the AoC driver's sysmmu_install() on the same
  * SysMMU-v8 hardware does for the AoC. The table is cleaned to memory: the MMU walks it through its own bus
  * master, not through the processors' caches.
  */
-static void
+static bool
 sysmmu_identity(void)
 {
 	vm_offset_t table = 0;
 
-	if (kmem_alloc_contig(kernel_map, &table, SYSMMU_LV1_SIZE, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	if (kmem_alloc_contig(kernel_map, &table, SYSMMU_LV1_SIZE, 0, 0, (SYSMMU_LV1_SIZE >> PAGE_SHIFT) - 1, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		lynx_tlog("lynx_wifi: 3: no 256 KiB for the System MMU's first-level table\n");
-		return;
+		return false;
 	}
 	for (uint32_t i = 0; i < SYSMMU_LV1_ENTRIES; i++) {
 		*(volatile uint32_t *)(table + 4 * i) = (i << 16) | SYSMMU_SECT | SYSMMU_SHAREABLE;
@@ -1003,12 +1075,16 @@ sysmmu_identity(void)
 	clean_dcache(table, SYSMMU_LV1_SIZE, FALSE);
 
 	wr(sysmmu + SYSMMU_CTRL, SYSMMU_CTRL_BLOCK);    /* block while the table goes in */
-	wr(sysmmu + SYSMMU_VM_FLPT_BASE, (uint32_t)(kvtophys(table) >> 12));
-	wr(sysmmu + SYSMMU_VM_ALL_INV, 1);
-	wr(sysmmu + SYSMMU_VM_CTRL, SYSMMU_VID_STALL | SYSMMU_VID_ENABLE);       /* stall on fault, VID 0 on */
+	for (unsigned vid = 0; vid <= 1; vid++) {
+		vm_offset_t bank = sysmmu + vid * SYSMMU_VM_STRIDE;
+		wr(bank + SYSMMU_VM_FLPT_BASE, (uint32_t)(kvtophys(table) >> 12));
+		wr(bank + SYSMMU_VM_ALL_INV, 1);
+		wr(bank + SYSMMU_VM_CTRL, SYSMMU_VID_STALL | SYSMMU_VID_ENABLE);
+	}
 	wr(sysmmu + SYSMMU_CTRL, SYSMMU_CTRL_ENABLE);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	lynx_tlog("lynx_wifi: 3: the System MMU: 1:1 table at 0x%llx, CTRL 0x%x\n", kvtophys(table), rd(sysmmu + SYSMMU_CTRL));
+	return true;
 }
 
 /* the DMA gates' own clocks, then the gates themselves (the probe gates these before touching S2MPU/SysMMU) */
@@ -1031,11 +1107,41 @@ sbl_buffer(uint64_t *phys)
 	uint64_t size = 0;
 	const uint8_t *fw = hakios_image_file("fw", FW_NAME, &size, NULL);
 	vm_offset_t buf = 0;
+	uint32_t low = 0;
 
 	if (fw == NULL || size < SBL_SIZE) {
 		lynx_tlog("lynx_wifi: 3: no fw/%s in the small image (or it is short): put the phone's /vendor/firmware/%s into "
 		    "fw-lynx and build the user space again\n", FW_NAME, FW_NAME);
 		return 0;
+	}
+	PE_parse_boot_argn("wifi_low_sbl", &low, sizeof(low));
+	if (low) {
+		DTEntry chosen;
+		const void *prop = NULL;
+		unsigned int len = 0;
+		uint64_t region[2];
+
+		/* The generic xnuloader uses this address for its payload. */
+		if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+		    SecureDTGetProperty(chosen, "lynx-wifi-sbl", &prop, &len) != kSuccess || len != sizeof(region)) {
+			lynx_tlog("lynx_wifi: 3: wifi_low_sbl requires lynxld with lynx-wifi-sbl\n");
+			return 0;
+		}
+		memcpy(region, prop, sizeof(region));
+		if (region[0] != 0xf0000000ull || region[1] != SBL_SIZE) {
+			lynx_tlog("lynx_wifi: 3: unexpected lynx-wifi-sbl range\n");
+			return 0;
+		}
+		buf = ml_io_map_wcomb(region[0], SBL_SIZE);
+		if (!buf) {
+			lynx_tlog("lynx_wifi: 3: low SBL mapping failed\n");
+			return 0;
+		}
+		memcpy((void *)buf, fw, SBL_SIZE);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		*phys = region[0];
+		lynx_tlog("lynx_wifi: 3: low SBL staged at 0x%llx\n", *phys);
+		return buf;
 	}
 	if (kmem_alloc_contig(kernel_map, &buf, SBL_SIZE, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
@@ -1058,7 +1164,7 @@ sbl_buffer(uint64_t *phys)
 static void
 wlaon_pwr_ctrl(void)
 {
-	vm_offset_t bar = BAR0;
+	vm_offset_t bar = bar0_va;
 	uint32_t before = winrd(bar, WLAON_QFPROM_PWR_CTRL_REG);
 	uint32_t after;
 
@@ -1079,7 +1185,7 @@ wlaon_pwr_ctrl(void)
 static void
 inbound_atu(unsigned int level)
 {
-	vm_offset_t a = dbi + ATU_INBOUND0;
+	vm_offset_t a = atu + (ATU_INBOUND0 - ATU0);
 	uint32_t ctrl1, ctrl2, lower, limit, target;
 
 	if (level < 1) {
@@ -1105,17 +1211,17 @@ inbound_atu(unsigned int level)
 }
 
 /* mhi_fw_load_bhi(): STATUS 0, the image's address and size, the doorbell, then EXECENV awaited */
-static void
+static bool
 bhi_download(uint64_t img)
 {
-	vm_offset_t bar = BAR0, bhi = rd(bar + BHIOFF);
+	vm_offset_t bar = bar0_va, bhi = rd(bar + BHIOFF);
 	uint32_t st = 0, ee = 0, lastst = 0xffffffffu, lastee = 0xffffffffu;
 	uint32_t dl_s = 4;
 	uint64_t until;
 
 	if (bhi == 0 || bhi >= 0x100000 || (bhi & 3)) {
 		lynx_tlog("lynx_wifi: 3: no usable BHI (BHIOFF 0x%x): the download is not attempted\n", bhi);
-		return;
+		return false;
 	}
 	PE_parse_boot_argn("wifi_dl_s", &dl_s, sizeof(dl_s));
 	if (dl_s > 120) {
@@ -1127,6 +1233,10 @@ bhi_download(uint64_t img)
 	wr(bar + bhi + BHI_IMGADDR_HIGH, (uint32_t)(img >> 32));
 	wr(bar + bhi + BHI_IMGADDR_LOW, (uint32_t)img);
 	wr(bar + bhi + BHI_IMGSIZE, SBL_SIZE);
+	uint32_t pci_before = rd(cfg_va + 0x04) >> 16;
+	lynx_tlog("lynx_wifi: 3: pre-BHI PBL 0x%x bootstrap 0x%x VM0 0x%x VM1 0x%x\n",
+	    winrd(bar, 0x01b000f8), winrd(bar, 0x01910008), rd(sysmmu + SYSMMU_VM_CTRL),
+	    rd(sysmmu + SYSMMU_VM_CTRL + SYSMMU_VM_STRIDE));
 	wr(bar + bhi + BHI_IMGTXDB, 0x1234567u);        /* a session id, any non-zero 30 bits */
 	lynx_tlog("lynx_wifi: 3: BHI doorbell rung for 0x%llx\n", img);
 	for (;;) {
@@ -1145,11 +1255,20 @@ bhi_download(uint64_t img)
 		}
 		delay(200);
 	}
+	uint32_t pci_after = rd(cfg_va + 0x04) >> 16;
+	lynx_tlog("lynx_wifi: 3: post-BHI PBL 0x%x SysMMU INT 0x%x VA 0x%x INFO 0x%x S2MPU fault 0x%x\n",
+	    winrd(bar, 0x01b000f8), rd(sysmmu + SYSMMU_INT_STATUS), rd(sysmmu + SYSMMU_FAULT_VA_LOW),
+	    rd(sysmmu + SYSMMU_FAULT_INFO), rd(s2mpu + S2MPU_FAULT_STATUS));
+	lynx_tlog("lynx_wifi: 3: PCI status before/after BHI 0x%x -> 0x%x\n", pci_before, pci_after);
+	if (pci_after != 0xffffu && ((pci_after & ~pci_before) & (1u << 12))) {
+		lynx_tlog("lynx_wifi: 3: new Received Target Abort during BHI\n");
+	}
 	lynx_tlog("lynx_wifi: 3: ERRCODE 0x%x ERRDGB1..3 0x%x 0x%x 0x%x; MHISTATUS 0x%x MHICTRL 0x%x MHIVER 0x%x\n",
 	    rd(bar + bhi + BHI_ERRCODE), rd(bar + bhi + BHI_ERRDBG1), rd(bar + bhi + BHI_ERRDBG2), rd(bar + bhi + BHI_ERRDBG3),
 	    rd(bar + MHISTATUS), rd(bar + MHICTRL), rd(bar + MHIVER));
-	if (ee == 1) {
+	if (ee == 1 && ((st >> 30) & 3u) != BHI_STATUS_ERROR) {
 		lynx_tlog("lynx_wifi: 3: WIFI FIRST LOADER (SBL) RUNNING: the chip read our memory\n");
+		return true;
 	} else if (((st >> 30) & 3u) == BHI_STATUS_SUCCESS) {
 		lynx_tlog("lynx_wifi: 3: image taken, but no SBL yet\n");
 	} else if (((st >> 30) & 3u) == BHI_STATUS_ERROR) {
@@ -1157,28 +1276,31 @@ bhi_download(uint64_t img)
 	} else {
 		lynx_tlog("lynx_wifi: 3: BHI DOWNLOAD DID NOT COMPLETE (no SBL within the bound)\n");
 	}
+	return false;
 }
 
-static void
+static bool
 lynx_wifi_step3(void)
 {
 	vm_offset_t buf;
 	uint64_t phys = 0;
 
 	if (!announce(3, "the S2MPU and the System MMU opened, the WLAN domain released, then the SBL over BHI")) {
-		return;
+		return false;
 	}
 	if (!link_up) {
 		lynx_tlog("lynx_wifi: 3: no link: nothing is done\n");
-		return;
+		return false;
 	}
 	buf = sbl_buffer(&phys);
 	if (buf == 0) {
-		return;
+		return false;
 	}
 	dma_gates_on();
 	s2mpu_open();
-	sysmmu_identity();
+	if (!sysmmu_identity()) {
+		return false;
+	}
 	wlaon_pwr_ctrl();               /* release the WLAN domain before the doorbell (the v7 finding) */
 	{
 		uint32_t iatu = 0;
@@ -1186,7 +1308,7 @@ lynx_wifi_step3(void)
 		PE_parse_boot_argn("wifi_iatu", &iatu, sizeof(iatu));
 		inbound_atu(iatu);
 	}
-	bhi_download(phys);
+	return bhi_download(phys);
 }
 
 /* ---- step 4: the MHI context arrays and the RESET -> READY transition ---- */
@@ -1202,7 +1324,7 @@ struct mhi_ctxt { uint32_t w[11]; };
 static void
 lynx_wifi_step4(void)
 {
-	vm_offset_t bar = BAR0;
+	vm_offset_t bar = bar0_va;
 	uint32_t cfg, nch, ner;
 	vm_offset_t chan = 0, ev = 0, cmd = 0;
 	uint64_t chan_pa, ev_pa, cmd_pa;
@@ -1294,33 +1416,41 @@ lynx_wifi_teardown(void)
 {
 	uint32_t v;
 
-	if (!link_up) {
+	if (!pins_active) {
 		return;
 	}
 	lynx_tlog("lynx_wifi: the chip and the link are switched back off\n");
-	rmw(CFG + 0x04, 0x6u, 0);                       /* memory space, bus master off */
-	wr(dbi + ATU0 + 0x200 + 0x04, 0);               /* outbound viewport off */
+	if (endpoint_found) {
+		wr16(cfg_va + 0x04, (uint16_t)(rd(cfg_va + 0x04) & ~0x6u));
+	}
+	if (link_up) {
+		wr(atu + 0x200 + 0x04, 0);
+		wr(atu + 0x04, 0);
+	}
 	rmw(gph2 + 4, 1u << 0, 0);                      /* PERST low */
-	wr(elbi + PCIE_APP_LTSSM_ENABLE, 0);
-	v = rd(elbi + PCIE_SOFT_RESET);
-	v &= ~SOFT_PWR_RESET;
-	wr(elbi + PCIE_SOFT_RESET, v);
-	delay(20);
-	v |= SOFT_PWR_RESET;
-	wr(elbi + PCIE_SOFT_RESET, v);
-	phy_all_pwrdn();
+	if (phy_active) {
+		wr(elbi + PCIE_APP_LTSSM_ENABLE, 0);
+		v = rd(elbi + PCIE_SOFT_RESET);
+		wr(elbi + PCIE_SOFT_RESET, v & ~SOFT_PWR_RESET);
+		delay(20);
+		wr(elbi + PCIE_SOFT_RESET, v | SOFT_PWR_RESET);
+		phy_all_pwrdn();
+	}
 	rmw(gph2 + 4, 1u << 4, 0);                      /* WLAN_EN low */
 	delay(5000);
-	rmw(gph2 + 4, 1u << 5, 0);                      /* buck low */
+	/* Bluetooth shares the buck. Do not pulse it low if lynxld left it on. */
+	if (!(saved_dat & (1u << 5))) {
+		rmw(gph2 + 4, 1u << 5, 0);
+	}
 	/* the state step 1 found, put back */
 	wr(gph2 + 8, saved_pud);
 	wr(gph2, saved_con);
 	rmw(gph2 + 4, 0x33u, saved_dat & 0x33u);
 	if (saved_bypassed) {
-		smc_priv_reg(pmu + 0x3ec4, 0x1, 0x0);   /* the PHY isolation back on, as ABL had it */
+		smc_priv_reg(PMU + 0x3ec4, 0x1, 0x0);   /* the PHY isolation back on, as ABL had it */
 	}
 	wr(cmu + 0x800, saved_opt);
-	link_up = false;
+	link_up = endpoint_found = bar_ready = pins_active = phy_active = saved_bypassed = false;
 }
 
 static void
@@ -1331,6 +1461,10 @@ lynx_wifi_run(__unused void *parameter, __unused wait_result_t result)
 	elbi = ml_io_map(ELBI, MAP_SIZE);
 	phy = ml_io_map(PHY, MAP_SIZE);
 	dbi = ml_io_map(DBI, MAP_SIZE);
+	/* ATU is 3 MiB beyond DBI, outside the 64 KiB register mapping. */
+	atu = ml_io_map(DBI + ATU0, 0x1000);
+	cfg_va = ml_io_map(CFG, CFG_SIZE);
+	bar0_va = ml_io_map(BAR0, BAR0_SIZE);
 	pcs = ml_io_map(PCS, MAP_SIZE);
 	cmu = ml_io_map(CMU, MAP_SIZE);
 	cmutop = ml_io_map(CMUTOP, MAP_SIZE);
@@ -1340,14 +1474,22 @@ lynx_wifi_run(__unused void *parameter, __unused wait_result_t result)
 	sysmmu = ml_io_map(SYSMMU, MAP_SIZE);
 	acpm_mbox = ml_io_map(ACPM_MBOX, 0x1000);
 	acpm_sram = ml_io_map(ACPM_SRAM, ACPM_SRAM_SIZE);
-	if (!elbi || !phy || !dbi || !pcs || !cmu || !cmutop || !pmu || !gph2 || !s2mpu || !sysmmu || !acpm_mbox || !acpm_sram) {
+	if (!elbi || !phy || !dbi || !atu || !cfg_va || !bar0_va ||
+	    !pcs || !cmu || !cmutop || !pmu || !gph2 || !s2mpu || !sysmmu || !acpm_mbox || !acpm_sram) {
 		lynx_tlog("lynx_wifi: a block could not be mapped: nothing is done\n");
+		lynx_power_key_acpm_ready();
 		return;
 	}
 	lynx_wifi_step1();
+	if (!bar_ready) {
+		lynx_tlog("lynx_wifi: 1: endpoint not ready; skipping MHI and BHI\n");
+		lynx_wifi_teardown();
+		return;
+	}
 	lynx_wifi_step2();
-	lynx_wifi_step3();
-	lynx_wifi_step4();
+	if (lynx_wifi_step3()) {
+		lynx_wifi_step4();
+	}
 	PE_parse_boot_argn("wifi_keep", &keep, sizeof(keep));
 	if (!keep) {
 		lynx_wifi_teardown();
@@ -1363,6 +1505,8 @@ lynx_wifi_call(thread_call_param_t which, __unused thread_call_param_t p1)
 
 	if (kernel_thread_start(lynx_wifi_run, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	} else {
+		lynx_power_key_acpm_ready();
 	}
 }
 
@@ -1384,6 +1528,10 @@ lynx_wifi_init(void)
 		delay_s = 120;
 	}
 	start = thread_call_allocate(lynx_wifi_call, NULL);
+	if (!start) {
+		lynx_power_key_acpm_ready();
+		return;
+	}
 	clock_interval_to_deadline(delay_s, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(start, deadline);
 }

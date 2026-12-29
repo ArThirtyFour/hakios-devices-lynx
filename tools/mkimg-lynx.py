@@ -5,7 +5,9 @@ Host-only; never touches a device."""
 import argparse, pathlib, struct, subprocess, sys, tempfile, zlib
 LOADER_OFF, PAYLOAD_OFF, TEXT_END = 0x10000, 0x200000, 0x21b0000
 a = argparse.ArgumentParser(); a.add_argument('stock_boot'); a.add_argument('raw_kernel'); a.add_argument('loader'); a.add_argument('out'); a.add_argument('--gspe'); a.add_argument('--rd'); a.add_argument('--cmd', default='')
+a.add_argument('--usb-rd', action='store_true', help='send --rd after system.apfs with lynxrun instead of embedding it')
 a = a.parse_args()
+if a.usb_rd and not (a.gspe and a.rd): sys.exit('--usb-rd requires --gspe and --rd')
 stock = pathlib.Path(a.stock_boot).read_bytes(); raw = pathlib.Path(a.raw_kernel).read_bytes(); ld = pathlib.Path(a.loader).read_bytes()
 if raw[:2] != b'MZ' or raw[56:60] != b'ARMd': sys.exit('not an arm64 Image')
 if LOADER_OFF + len(ld) > PAYLOAD_OFF: sys.exit('loader too big')
@@ -14,7 +16,17 @@ def al16(b): return b + bytes((-len(b)) % 16)
 if a.gspe and a.rd:
     g = pathlib.Path(a.gspe).read_bytes(); r = pathlib.Path(a.rd).read_bytes(); c = a.cmd.encode() + b'\0'
     if len(c) > 400: sys.exit('cmdline too long')
-    blob = b'LYNXPAY2' + struct.pack('<IIIIII', len(g), zlib.crc32(g), len(r), zlib.crc32(r), len(c), 0) + al16(g) + al16(r) + c
+    if a.usb_rd:
+        if len(r) < 4096 or len(r) % 4096 or r[32:36] != b'NXSB': sys.exit('invalid USB ramdisk')
+        if len(g) < 48 or g[:8] != b'GSPE01\0\0': sys.exit('invalid GSPE header')
+        count, kvb = struct.unpack_from('<IQ', g, 12)
+        if not 1 <= count <= 32 or len(g) < 48 + 32 * count: sys.exit('invalid GSPE segment count')
+        segments = [struct.unpack_from('<QQ', g, 48 + i * 32) for i in range(count)]
+        end = max((vm + size - kvb for vm, size in segments if size), default=0)
+        if end <= 0 or ((end + 16383) & ~16383) + ((len(r) + 16383) & ~16383) > 0x08000000:
+            sys.exit('kernel and USB ramdisk do not fit below the system image')
+    magic = b'LYNXPAY3' if a.usb_rd else b'LYNXPAY2'
+    blob = magic + struct.pack('<IIIIII', len(g), zlib.crc32(g), len(r), zlib.crc32(r), len(c), 0) + al16(g) + (b'' if a.usb_rd else al16(r)) + c
 elif a.gspe:
     g = pathlib.Path(a.gspe).read_bytes()
     blob = b'LYNXPAY1' + struct.pack('<II', len(g), zlib.crc32(g)) + g

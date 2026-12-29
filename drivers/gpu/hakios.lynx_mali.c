@@ -2110,6 +2110,18 @@ slot_make(unsigned int s)
 	return true;
 }
 
+/* Other slots may still have unacknowledged doorbells. Only change this slot's request bit. */
+static void
+slot_ring(unsigned int s)
+{
+	uint32_t bit = 1u << s;
+
+	from_gpu(glb_out, 64);
+	glb_in[GLB_DB_REQ / 4] = (glb_in[GLB_DB_REQ / 4] & ~bit) | (~glb_out[GLB_DB_ACK / 4] & bit);
+	to_gpu(glb_in, 64);
+	ring_doorbell(0);
+}
+
 /* the slot's group ended (CSG TERMINATE): the slot is the firmware's to start again */
 static bool
 slot_stop(unsigned int s)
@@ -2121,10 +2133,7 @@ slot_stop(unsigned int s)
 	from_gpu(gout, 64);
 	gin[CSG_REQ / 4] = (gin[CSG_REQ / 4] & ~7u);            /* TERMINATE */
 	to_gpu(gin, 64);
-	from_gpu(glb_out, 64);
-	glb_in[GLB_DB_REQ / 4] = glb_out[GLB_DB_ACK / 4] ^ (1u << s);
-	to_gpu(glb_in, 64);
-	ring_doorbell(0);
+	slot_ring(s);
 	return acked(&gin[CSG_REQ / 4], &gout[CSG_ACK / 4], 7, 200);
 }
 
@@ -2213,10 +2222,7 @@ slot_start(unsigned int s, unsigned int g)
 	gin[CSG_ACK_IRQ_MASK / 4] = 0xffffffff;
 	gin[CSG_REQ / 4] = (gin[CSG_REQ / 4] & ~7u) | CSG_STATE_START;
 	to_gpu(gin, 128);
-	from_gpu(glb_out, 64);
-	glb_in[GLB_DB_REQ / 4] = glb_out[GLB_DB_ACK / 4] ^ (1u << s);
-	to_gpu(glb_in, 64);
-	ring_doorbell(0);
+	slot_ring(s);
 	if (!acked(&gin[CSG_REQ / 4], &gout[CSG_ACK / 4], 7, 200)) {
 		printf("mali: group %u did not start in slot %u (CSG_REQ 0x%x, ACK 0x%x)\n", g, s, gin[CSG_REQ / 4],
 		    gout[CSG_ACK / 4]);

@@ -43,6 +43,17 @@ extern kern_return_t thread_terminate(thread_t thread);
 #define PACKET_CNT      0x20
 
 static vm_offset_t spi, peric1, alive, oops;
+static uint32_t spi_timeouts;
+static bool wifi_rails_done;
+#ifdef HAKIOS_LYNX_WIFI
+/* ACPM channel 2 belongs to Wi-Fi until its one-shot PMIC transaction ends. */
+void lynx_power_key_acpm_ready(void);
+void
+lynx_power_key_acpm_ready(void)
+{
+	__atomic_store_n(&wifi_rails_done, true, __ATOMIC_RELEASE);
+}
+#endif
 
 /* Every message also goes to the ramoops console the loader writes (0xfd3ff000, read after a long-key reset as
  * /sys/fs/pstore/console-ramoops-0): header "DBGC", start, size; data from +12; the loader's count at +12+0x40000. */
@@ -131,6 +142,9 @@ spi_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 		spins++;
 	}
 	ok = got == length;
+	if (!ok) {
+		spi_timeouts++;
+	}
 	wr(spi + SLAVE_SEL, 1);
 	wr(spi + CH_CFG, rd(spi + CH_CFG) & ~3u);
 	wr(spi + PACKET_CNT, 0);
@@ -268,6 +282,7 @@ goodix_probe(void)
 
 static struct {
 	uint32_t polls, reports, touches, bad, last_x, last_y;
+	uint32_t gpa10, gpa8, key_edges;
 } seen;
 
 static struct {
@@ -417,7 +432,8 @@ kernel_log_wanted(const char *line, uint32_t n)
 	}
 	if (strnstr(line, "psci", n) || strnstr(line, "GenericARMCPU", n) || strnstr(line, "panic", n) ||
 	    strnstr(line, "secondary", n) || strnstr(line, "mali", n) || strnstr(line, "HakiosGPU", n) ||
-	    strnstr(line, "HakiosMetal", n) || strnstr(line, "BTLOG", n)) {
+	    strnstr(line, "HakiosMetal", n) || strnstr(line, "metal_test:", n) || strnstr(line, "BTLOG", n) ||
+	    strnstr(line, "sound_test:", n) || strnstr(line, "HakiosAudio:", n)) {
 		return true;
 	}
 	if (strnstr(line, "luetooth", n) || strnstr(line, "BlueTool", n)) {
@@ -511,21 +527,162 @@ lynx_touch_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		if (tick % (5 * (1000000 / poll_us)) == 0) {
 			kernel_log_scan();
-			tlog("lynx_touch: %u reports in %u looks (%u bad), %u finger positions, the last at %u, %u; cpus %u of %u\n",
-			    seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x, seen.last_y, processor_avail_count, real_ncpus);
+			tlog("lynx_touch: %u reports in %u looks (%u bad), %u finger positions, the last at %u, %u; cpus %u of %u; "
+			    "SPI timeouts %u; key edges %u, gpa10 %#x gpa8 %#x\n",
+			    seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x, seen.last_y, processor_avail_count, real_ncpus,
+			    spi_timeouts, seen.key_edges, seen.gpa10, seen.gpa8);
 		}
 		sleep_us(poll_us);
 	}
 }
 
-/* ---- buttons: plain GPIOs, active low (lynx FDT gpio_keys; power key-power pinctrl), polled with the touch ---------- */
-/* alive_d: pinctrl 0x180D0000: gpa10 at +0xE0, bit 0 power, bit 1 volume down */
+/* ---- Power: /acpm_mfd_bus@18100000/s2mpg12mfd@1f/s2mpg12-keys/button@1.
+ * gpa10-0 has a pinctrl state but no gpio-keys binding. As in Google's
+ * pmic_read_pwrkey_status(), read STATUS1.PWRON, never the clear-on-read IRQs.
+ * Channel layout: lynxld/acpm/acpm.c and acpm_lynx_cfg.h. */
+#define KEY_SRAM_SIZE  0x48000u
+#define KEY_CHANNEL    2u
+#define KEY_STATUS1    0x0au
+
+static struct {
+	vm_offset_t mbox, sram, req_rear, req_front, req_base, rsp_rear, rsp_front, rsp_base;
+	uint32_t len, seq, rear;
+	uint64_t deadline;
+	bool wait_wifi, pending, sampled, armed, down;
+} power;
+
+static bool
+power_channel_init(void)
+{
+	vm_offset_t sram = power.sram;
+	uint32_t n = rd(sram + 0xa018), tab = rd(sram + 0xa008);
+	if (n <= KEY_CHANNEL || n > 32 || (tab & 3) || tab > KEY_SRAM_SIZE - n * 0x48) {
+		return false;
+	}
+	vm_offset_t desc = sram + tab + KEY_CHANNEL * 0x48;
+	power.len = rd(desc + 0x34);
+	if (rd(desc) != KEY_CHANNEL || rd(desc + 0x0c) != 1 || rd(desc + 0x38) != 16 ||
+	    power.len < 3 || power.len > 256) {
+		return false;
+	}
+	/* The firmware calls AP requests RX and replies TX. Validate all queue
+	 * words and buffers, including their separation, before publishing. */
+	uint32_t off[] = { rd(desc + 0x10), rd(desc + 0x14), rd(desc + 0x18),
+	                   rd(desc + 0x28), rd(desc + 0x2c), rd(desc + 0x30) };
+	uint32_t size[] = { 4, 4, power.len * 16, 4, 4, power.len * 16 };
+	for (unsigned i = 0; i < 6; i++) {
+		if ((off[i] & 3) || off[i] > KEY_SRAM_SIZE - size[i] ||
+		    (off[i] < tab + n * 0x48 && tab < off[i] + size[i]) ||
+		    (off[i] < 0xa020 && 0xa000 < off[i] + size[i])) {
+			return false;
+		}
+		for (unsigned j = 0; j < i; j++) {
+			if (off[i] < off[j] + size[j] && off[j] < off[i] + size[i]) {
+				return false;
+			}
+		}
+	}
+	power.req_rear = sram + off[0];
+	power.req_front = sram + off[1];
+	power.req_base = sram + off[2];
+	power.rsp_rear = sram + off[3];
+	power.rsp_front = sram + off[4];
+	power.rsp_base = sram + off[5];
+	return true;
+}
+
+static void
+button_edge(const char *name, uint32_t record, bool down)
+{
+	seen.key_edges++;
+	tlog("lynx_touch: button %s %s\n", name, down ? "down" : "up");
+	hakios_touch_post(down ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP, record, 0, 0);
+}
+
+/* Read back on the next input tick so a slow PMIC cannot stall the touch screen.
+ * Stop on a foreign response or timeout: never drain it or repost the request. */
+static void
+power_poll(void)
+{
+	if (power.wait_wifi) {
+		if (!__atomic_load_n(&wifi_rails_done, __ATOMIC_ACQUIRE)) {
+			return;
+		}
+		power.wait_wifi = false;
+	}
+	if (!power.sram) {
+		return;
+	}
+	if (!power.len && !power_channel_init()) {
+		tlog("lynx_touch: invalid ACPM power key channel\n");
+		power.sram = 0;
+		return;
+	}
+	if (power.pending) {
+		uint32_t front = rd(power.rsp_front);
+		if (front == power.rear) {
+			if (mach_absolute_time() >= power.deadline) {
+				tlog("lynx_touch: power key ACPM timeout; polling stopped\n");
+				power.sram = 0;
+			}
+			return;
+		}
+		vm_offset_t reply = power.rsp_base + power.rear * 16;
+		if (front != (power.rear + 1) % power.len || rd(power.rsp_rear) != power.rear ||
+		    ((rd(reply) >> 16) & 63) != power.seq) {
+			tlog("lynx_touch: unexpected ACPM power key reply; polling stopped\n");
+			power.sram = 0;
+			return;
+		}
+		uint32_t result = rd(reply + 4);
+		wr(power.rsp_rear, front);
+		wr(power.mbox + 0x24, 1u << KEY_CHANNEL);
+		power.pending = false;
+		if (result >> 24) {
+			tlog("lynx_touch: S2MPG12 STATUS1 read error %u; polling stopped\n", result >> 24);
+			power.sram = 0;
+			return;
+		}
+		bool down = ((result >> 8) & 1u) != 0;
+		if (!power.sampled || power.down != down) {
+			tlog("lynx_touch: S2MPG12 STATUS1 %#x, PWRON %u\n", (result >> 8) & 0xff, down);
+			power.sampled = true;
+		}
+		if (!power.armed) {
+			/* A key held at startup must be released before its first press. */
+			power.armed = !down;
+		} else if (power.down != down) {
+			button_edge("power", HAKIOS_BUTTON_LOCK, down);
+		}
+		power.down = down;
+		return;
+	}
+	uint32_t front = rd(power.req_front), rear = rd(power.rsp_rear);
+	if (front >= power.len || rear >= power.len || front != rd(power.req_rear) ||
+	    rear != rd(power.rsp_front) || (front + 2) % power.len == rear) {
+		tlog("lynx_touch: ACPM power key channel busy or invalid; left untouched\n");
+		power.sram = 0;
+		return;
+	}
+	vm_offset_t slot = power.req_base + front * 16;
+	power.seq = power.seq % 63 + 1;
+	power.rear = rear;
+	wr(slot, (power.seq << 16) | (1u << 8) | KEY_STATUS1); /* speedy 0, PMIC address 1 */
+	wr(slot + 4, 0); /* FUNC_READ */
+	wr(slot + 8, 0);
+	wr(slot + 12, 0);
+	clock_interval_to_deadline(50, NSEC_PER_MSEC, &power.deadline);
+	wr(power.req_front, (front + 1) % power.len);
+	wr(power.mbox + 0x40, 1u << KEY_CHANNEL);
+	power.pending = true;
+}
+
+/* /gpio_keys: volume down (ALIVE gpa10-1) and up (FAR_ALIVE gpa8-5), active low. */
 static struct {
 	const char *name;
 	uint32_t record, bit;
 	bool far, down;
 } keys[] = {
-	{ "power", HAKIOS_BUTTON_LOCK, 0, false, false },
 	{ "volume down", HAKIOS_BUTTON_VOLUME_DOWN, 1, false, false },
 	{ "volume up", HAKIOS_BUTTON_VOLUME_UP, 5, true, false },     /* gpa8-5 at 0x180E0000 + 0x40 */
 };
@@ -534,14 +691,21 @@ static void
 buttons_init(void)
 {
 	alive_d = ml_io_map(0x180D0000ull, MAP_SIZE);
-	/* Volume up (gpa8-5) has no pull in the FDT, unlike power and volume down. On the phone this was written with, that
-	 * button is physically broken and its line reads 0 all the time, so volume up is UNTESTED here. The pad's own pull-up
-	 * (PUD +0x08, 4 bits a pin, 3 = up) and the FDT's pin function below were tried against that fault and changed
-	 * nothing; they are left in as harmless. */
-	tlog("lynx_touch: gpa8 before: con %#x dat %#x pud %#x\n", rd(alive + 0x40), rd(alive + 0x44), rd(alive + 0x48));
-	wr(alive + 0x40 + 0x08, (rd(alive + 0x40 + 0x08) & ~(0xfu << 20)) | (0x3u << 20));
-	sleep_ms(2);
-	tlog("lynx_touch: gpa8 pull-up: con %#x dat %#x pud %#x\n", rd(alive + 0x40), rd(alive + 0x44), rd(alive + 0x48));
+	uint32_t wifi = 0;
+#ifdef HAKIOS_LYNX_WIFI
+	PE_parse_boot_argn("wifi", &wifi, sizeof(wifi));
+#endif
+	power.wait_wifi = wifi != 0;
+	power.mbox = ml_io_map(0x18210000ull, 0x1000);
+	power.sram = ml_io_map(0x18500000ull, KEY_SRAM_SIZE);
+	if (!power.mbox || !power.sram) {
+		power.sram = 0;
+		tlog("lynx_touch: cannot map ACPM for power key\n");
+	} else if (power.wait_wifi) {
+		tlog("lynx_touch: power key waiting for Wi-Fi rail setup\n");
+	}
+	/* key-volup specifies no pull. gpa8-6 is the right amplifier's IRQ. */
+	wr(alive + 0x48, rd(alive + 0x48) & ~(0xfu << 20));
 	wr(alive + 0x40, rd(alive + 0x40) | (0xfu << 20));      /* the FDT's pin-function 0xf (interrupt input), as Linux has it */
 	sleep_ms(2);
 	tlog("lynx_touch: gpa8 function f: con %#x dat %#x pud %#x\n", rd(alive + 0x40), rd(alive + 0x44), rd(alive + 0x48));
@@ -556,15 +720,17 @@ buttons_poll(void)
 {
 	uint32_t a10 = rd(alive_d + 0xe0 + 0x04), a8 = rd(alive + 0x40 + 0x04);
 
+	seen.gpa10 = a10;
+	seen.gpa8 = a8;
 	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
 		bool down = (((keys[i].far ? a8 : a10) >> keys[i].bit) & 1u) == 0;
 
 		if (down != keys[i].down) {
 			keys[i].down = down;
-			tlog("lynx_touch: button %s %s\n", keys[i].name, down ? "down" : "up");
-			hakios_touch_post(down ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP, keys[i].record, 0, 0);
+			button_edge(keys[i].name, keys[i].record, down);
 		}
 	}
+	power_poll();
 }
 
 static thread_call_t start_call;

@@ -3,6 +3,5 @@
 
 driver LYNX_AMP
 	file    bsd/dev/hakios.lynx_amp.c
-	help    the Pixel 7a's speaker amplifiers: two CS35L41s on PERIC0 USI7 SPI (spi@10960000), the left on the
-	help    controller's own chip select, the right on a GPIO one (gpp22-1); both reset, their OTP boot, device and
-	help    revision ids, then set up for the AoC's TDM_0 (amp=N; speaker=1 lets lynx_amp_speaker(1) power them up)
+	help    the Pixel 7a's two CS35L41s on PERIC0 USI7 SPI (spi@10960000), GPIO selects gpp14-3 and gpp22-1.
+	help    amp=1 resets and identifies both; amp=2 also configures TDM_0. Only speaker=1 permits power-up.
