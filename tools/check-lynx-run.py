@@ -31,6 +31,24 @@ for key in ('power', 'volume down', 'volume up'):
 checks['power'][1].extend(['power key ACPM timeout', 'unexpected ACPM power key reply',
                            'S2MPG12 STATUS1 read error', 'invalid ACPM power key channel'])
 
+
+def complete_cycles(text, side):
+    # The driver logs the on-status immediately after each successful power-up.
+    powered = locked = False
+    for edge, lock in re.findall(rf'lynx amp: {side}(?:: powered (up|down)| on: .*?(PLL locked))', text):
+        if edge == 'up':
+            if powered:
+                return False
+            powered, locked = True, False
+        elif lock:
+            locked = powered
+        elif not powered or not locked:
+            return False
+        else:
+            powered = False
+    return not powered
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('log', type=Path)
 parser.add_argument('--framebuffer', type=Path, help='defaults to fb.raw beside the log')
@@ -45,9 +63,8 @@ for name in args.checks:
     faults = [p for p in errors + [r'panic\(cpu'] if re.search(p, text)]
     if name == 'amps':
         for side in ('left', 'right'):
-            events = re.findall(rf'lynx amp: {side}: powered (up|down)', text)
-            if events and events != ['up', 'down'] * (len(events) // 2):
-                missing.append(f'{side} complete on/off cycle')
+            if not complete_cycles(text, side):
+                missing.append(f'{side} complete on/off cycle with PLL lock')
     if name == 'display':
         path = args.framebuffer or args.log.with_name('fb.raw')
         if not path.is_file():
